@@ -10953,6 +10953,18 @@ class CppToCTranspiler {
         const n = src.length;
         while (i < n) {
           const ch = src[i];
+          if (ch === '"' || ch === '\'') {
+            const q = ch;
+            let p = i + 1;
+            while (p < n) {
+              if (src[p] === '\\') { p += 2; continue; }
+              if (src[p] === q) { p += 1; break; }
+              p += 1;
+            }
+            out += src.slice(i, p);
+            i = p;
+            continue;
+          }
           if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch === '_') {
             const prevCh = i > 0 ? src[i - 1] : '';
             const prevTwo = i > 1 ? src.slice(i - 2, i) : '';
@@ -10969,6 +10981,16 @@ class CppToCTranspiler {
               let depth = 1;
               let p = k + 1;
               while (p < n && depth > 0) {
+                if (src[p] === '"' || src[p] === '\'') {
+                  const q = src[p];
+                  p += 1;
+                  while (p < n) {
+                    if (src[p] === '\\') { p += 2; continue; }
+                    if (src[p] === q) { p += 1; break; }
+                    p += 1;
+                  }
+                  continue;
+                }
                 if (src[p] === '(') depth += 1;
                 else if (src[p] === ')') depth -= 1;
                 p += 1;
@@ -12028,10 +12050,6 @@ class Cpp98Compiler {
       }
       return _match;
     });
-    for (const [sourceStyleName, emittedName] of emittedHelperNameMap.entries()) {
-      const sourceEscaped = String(sourceStyleName).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      out = out.replace(new RegExp(`\\b${sourceEscaped}\\s*\\(`, 'g'), `${emittedName}(`);
-    }
     const localHelperAliasMap = new Map();
     out.replace(
       /(?:^|\n)\s*(?:extern\s+)?(?:[A-Za-z_][A-Za-z0-9_\s\*]*?)\s+(maia_[A-Za-z0-9_]+(?:__[A-Za-z0-9_]+)?)\s*\(/g,
@@ -12043,9 +12061,20 @@ class Cpp98Compiler {
         return _match;
       }
     );
-    for (const [sourceStyleName, emittedName] of localHelperAliasMap.entries()) {
-      const sourceEscaped = String(sourceStyleName).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      out = out.replace(new RegExp(`\\b${sourceEscaped}\\s*\\(`, 'g'), `${emittedName}(`);
+    for (const [sourceStyleName, emittedName] of emittedHelperNameMap.entries()) {
+      if (!localHelperAliasMap.has(sourceStyleName)) {
+        localHelperAliasMap.set(sourceStyleName, emittedName);
+      }
+    }
+    if (localHelperAliasMap.size > 0) {
+      out = out.replace(
+        /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b(__maia_[A-Za-z0-9_]+)\s*\(/g,
+        (token, helperCallName) => {
+          if (!helperCallName) return token;
+          const mapped = localHelperAliasMap.get(helperCallName);
+          return mapped ? `${mapped}(` : token;
+        }
+      );
     }
     if (/\bReflect__pvpvl\s*\(/.test(out)) {
       out = out.replace(/\b__Reflect\s*\(/g, 'Reflect__pvpvl(');
