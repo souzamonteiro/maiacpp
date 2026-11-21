@@ -10412,6 +10412,16 @@ class CppToCTranspiler {
     rawBody = lowerImmediateStringThrowCatch(rawBody);
     if (rawBody === null) return null;
 
+    const protectedThrowLiterals = [];
+    rawBody = String(rawBody || '').replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, (lit) => {
+      const ph = `__MAIA_THROW_LIT_${protectedThrowLiterals.length}__`;
+      protectedThrowLiterals.push(lit);
+      return ph;
+    });
+    rawBody = rawBody
+      .replace(/\bthrow\s+([^;]+);/g, '__exc_throw(1, (void*)($1));')
+      .replace(/\bthrow\s*;/g, '__exc_throw(1, (void*)0);');
+    rawBody = rawBody.replace(/__MAIA_THROW_LIT_(\d+)__/g, (_m, idx) => protectedThrowLiterals[Number(idx)] || _m);
     const compactBody = cleanFunctionBodyText(rawBody);
     // Generic template bodies that still reference symbolic T should not be emitted as C text.
     if (/\bT\b/.test(rawBody) && String(fn?.name || '').toLowerCase().includes('swap')) {
@@ -10424,7 +10434,7 @@ class CppToCTranspiler {
       .replace(/'(?:[^'\\]|\\.)*'/g, "''");
     // NOTE: static_cast/const_cast/dynamic_cast are lowered to C-style casts below.
     // Reject only reinterpret_cast here.
-    if (/\b(template|try|catch|throw|class|namespace|operator\s*\(|reinterpret_cast)\b|std::cout|std::cin|std::endl/.test(rawBodySansLiterals)) {
+    if (/\b(template|try|catch|class|namespace|operator\s*\(|reinterpret_cast)\b|std::cout|std::cin|std::endl/.test(rawBodySansLiterals)) {
       return null;
     }
 
@@ -10846,7 +10856,7 @@ class CppToCTranspiler {
         }
         return match;
       });
-      const rewrittenCalls = protectedSource.replace(/\b([A-Za-z_][A-Za-z0-9_:]*)\s*\(([^()]*)\)/g, (match, name, argsRaw) => {
+      const rewriteCallMatch = (match, name, argsRaw) => {
         const callee = String(name || '').trim();
         if (!callee) return match;
         const splitTopLevelArgs = (raw) => {
@@ -10936,7 +10946,52 @@ class CppToCTranspiler {
         if (callee.startsWith('__') && (!mangled || mangled === callee)) return match;
         if (!mangled || mangled === callee) return `${callee}(${rewrittenArgs.join(', ')})`;
         return `${mangled}(${rewrittenArgs.join(', ')})`;
-      });
+      };
+      const rewriteBalancedCalls = (src) => {
+        let out = '';
+        let i = 0;
+        const n = src.length;
+        while (i < n) {
+          const ch = src[i];
+          if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch === '_') {
+            const prevCh = i > 0 ? src[i - 1] : '';
+            const prevTwo = i > 1 ? src.slice(i - 2, i) : '';
+            let j = i;
+            while (j < n && ((src[j] >= 'A' && src[j] <= 'Z') || (src[j] >= 'a' && src[j] <= 'z') || (src[j] >= '0' && src[j] <= '9') || src[j] === '_' || src[j] === ':')) {
+              j += 1;
+            }
+            const name = src.slice(i, j);
+            let k = j;
+            while (k < n && (src[k] === ' ' || src[k] === '\t' || src[k] === '\n' || src[k] === '\r')) {
+              k += 1;
+            }
+            if (k < n && src[k] === '(' && prevCh !== '.' && prevTwo !== '->') {
+              let depth = 1;
+              let p = k + 1;
+              while (p < n && depth > 0) {
+                if (src[p] === '(') depth += 1;
+                else if (src[p] === ')') depth -= 1;
+                p += 1;
+              }
+              if (depth === 0) {
+                const rawInner = src.slice(k + 1, p - 1);
+                const rewrittenInner = rewriteBalancedCalls(rawInner);
+                const fullMatch = `${name}${src.slice(j, k)}(${rewrittenInner})`;
+                out += rewriteCallMatch(fullMatch, name, rewrittenInner);
+                i = p;
+                continue;
+              }
+            }
+            out += name;
+            i = j;
+            continue;
+          }
+          out += ch;
+          i += 1;
+        }
+        return out;
+      };
+      const rewrittenCalls = rewriteBalancedCalls(protectedSource);
       const knownFunctions = Array.isArray(allFns) ? allFns : [];
       const rewrittenFunctionRefs = rewrittenCalls.replace(
         /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b([A-Za-z_][A-Za-z0-9_]*)\b/g,
