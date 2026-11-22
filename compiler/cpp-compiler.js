@@ -12077,7 +12077,10 @@ class Cpp98Compiler {
       );
     }
     if (/\bReflect__pvpvl\s*\(/.test(out)) {
-      out = out.replace(/\b__Reflect\s*\(/g, 'Reflect__pvpvl(');
+      out = out.replace(
+        /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b__Reflect\s*\(/g,
+        (token) => (token.startsWith('"') || token.startsWith("'") ? token : 'Reflect__pvpvl(')
+      );
     }
     if (stringLikeRuntimeFns.size > 0) {
       for (const fnName of stringLikeRuntimeFns) {
