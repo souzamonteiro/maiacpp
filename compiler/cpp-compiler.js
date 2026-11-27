@@ -11072,14 +11072,18 @@ class CppToCTranspiler {
       for (const line of srcLines) noteDeclaration(line);
 
       const out = srcLines.map((line) => {
-        const converted = String(line || '').replace(/for\s*\(\s*((?:const\s+)?(?:int|double|float|long|short|char|bool))\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;]+);/g, (match, typeName, name, initExpr) => {
-          const varName = String(name || '').trim();
-          const normalizedType = String(typeName || '').trim();
-          if (!declared.has(varName) && !hoisted.has(varName)) {
-            hoisted.set(varName, normalizedType);
+        const converted = String(line || '').replace(
+          /"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\/\/.*$|for\s*\(\s*((?:const\s+)?(?:int|double|float|long|short|char|bool))\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;]+);/g,
+          (match, typeName, name, initExpr) => {
+            if (!typeName) return match;
+            const varName = String(name || '').trim();
+            const normalizedType = String(typeName || '').trim();
+            if (!declared.has(varName) && !hoisted.has(varName)) {
+              hoisted.set(varName, normalizedType);
+            }
+            return `for (${varName} = ${String(initExpr || '').trim()};`;
           }
-          return `for (${varName} = ${String(initExpr || '').trim()};`;
-        });
+        );
         return converted;
       });
 
