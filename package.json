@@ -9,6 +9,7 @@
     "webcpp": "compiler/cpp-compiler.js"
   },
   "files": [
+    "bin/webcpp.js",
     "bin/webcpp.sh",
     "bin/run-test-cpp.sh",
     "bin/run-test-node.sh",
