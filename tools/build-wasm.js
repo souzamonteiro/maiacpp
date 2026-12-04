@@ -181,6 +181,7 @@ function buildBundleJs(outPath) {
   ].join('\n');
 
   bundle = bundle
+    .replace(/return rx\.exec\(sub\);/g, 'return sub.match(rx);')
     .replace(/\.filter\(Boolean\)/g, '.filter((x) => !!x)')
     .replace(/\.codePointAt\(/g, '.charCodeAt(')
     .replace(/\.substring\(/g, '.slice(')

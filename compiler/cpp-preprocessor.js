@@ -13,21 +13,29 @@
 const fs = require('fs');
 const path = require('path');
 
+function ppRxExec(rx, sub) {
+  rx.lastIndex = 0;
+  return rx.exec(sub);
+}
+
 function ppReplaceCb(str, rx, cb) {
   const s = String(str || '');
-  rx.lastIndex = 0;
+  const sLen = s.length | 0;
   const parts = [];
-  let last = 0;
+  let last = 0 | 0;
   let m;
-  while ((m = rx.exec(s)) !== null) {
-    parts.push(s.slice(last, m.index));
-    parts.push(String(cb(m)));
-    last = m.index + m[0].length;
-    if (m[0].length === 0) {
-      if (last >= s.length) break;
+  while ((m = ppRxExec(rx, s.slice(last))) !== null) {
+    const mIndex = m.index | 0;
+    const absIndex = (last + mIndex) | 0;
+    const matchStr = m[0] || '';
+    const matchLen = matchStr.length | 0;
+    parts.push(s.slice(last, absIndex));
+    parts.push(cb(m));
+    last = (absIndex + matchLen) | 0;
+    if (matchLen === 0) {
+      if (last >= sLen) break;
       parts.push(s[last]);
-      last += 1;
-      rx.lastIndex = last;
+      last = (last + 1) | 0;
     }
   }
   if (last === 0 && parts.length === 0) return s;

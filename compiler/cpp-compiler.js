@@ -16,21 +16,29 @@ function lastIndexOfChar(text, ch) {
   return -1;
 }
 
+function maiaRxExec(rx, sub) {
+  rx.lastIndex = 0;
+  return rx.exec(sub);
+}
+
 function maiaReplaceCb(str, rx, cb) {
   const s = String(str || '');
-  rx.lastIndex = 0;
+  const sLen = s.length | 0;
   const parts = [];
-  let last = 0;
+  let last = 0 | 0;
   let m;
-  while ((m = rx.exec(s)) !== null) {
-    parts.push(s.slice(last, m.index));
-    parts.push(String(cb(m, s)));
-    last = m.index + m[0].length;
-    if (m[0].length === 0) {
-      if (last >= s.length) break;
+  while ((m = maiaRxExec(rx, s.slice(last))) !== null) {
+    const mIndex = m.index | 0;
+    const absIndex = (last + mIndex) | 0;
+    const matchStr = m[0] || '';
+    const matchLen = matchStr.length | 0;
+    parts.push(s.slice(last, absIndex));
+    parts.push(cb(m, s, absIndex));
+    last = (absIndex + matchLen) | 0;
+    if (matchLen === 0) {
+      if (last >= sLen) break;
       parts.push(s[last]);
-      last += 1;
-      rx.lastIndex = last;
+      last = (last + 1) | 0;
     }
   }
   if (last === 0 && parts.length === 0) return s;
@@ -40,21 +48,29 @@ function maiaReplaceCb(str, rx, cb) {
 
 function maiaReplaceOnceCb(str, rx, cb) {
   const s = String(str || '');
-  rx.lastIndex = 0;
-  const m = rx.exec(s);
+  const m = maiaRxExec(rx, s);
   if (!m) return s;
-  return `${s.slice(0, m.index)}${String(cb(m, s))}${s.slice(m.index + m[0].length)}`;
+  const mIndex = m.index | 0;
+  const matchStr = m[0] || '';
+  const matchLen = matchStr.length | 0;
+  return `${s.slice(0, mIndex)}${cb(m, s, mIndex)}${s.slice((mIndex + matchLen) | 0)}`;
 }
 
 function maiaScanRx(str, rx, cb) {
   const s = String(str || '');
-  rx.lastIndex = 0;
+  const sLen = s.length | 0;
+  let last = 0 | 0;
   let m;
-  while ((m = rx.exec(s)) !== null) {
+  while ((m = maiaRxExec(rx, s.slice(last))) !== null) {
+    const mIndex = m.index | 0;
+    const absIndex = (last + mIndex) | 0;
+    const matchStr = m[0] || '';
+    const matchLen = matchStr.length | 0;
     cb(m);
-    if (m[0].length === 0) {
-      if (m.index >= s.length) break;
-      rx.lastIndex = m.index + 1;
+    last = (absIndex + matchLen) | 0;
+    if (matchLen === 0) {
+      if (last >= sLen) break;
+      last = (last + 1) | 0;
     }
   }
 }
@@ -104,6 +120,22 @@ class ClassType extends Type {
     this.localSourceName = null;
     this.defaultAccess = 'private';
   }
+}
+
+function createClassType(name) {
+  return {
+    kind: 'class',
+    name: name || 'class',
+    bases: [],
+    members: [],
+    methods: [],
+    constructors: [],
+    destructor: null,
+    hasVtable: false,
+    namespacePath: [],
+    localSourceName: null,
+    defaultAccess: 'private'
+  };
 }
 
 class FunctionType extends Type {
@@ -265,28 +297,27 @@ function findMatchingBrace(text, openIndex) {
 
 function flattenSimpleNamespaces(source, maxPasses = 4) {
   let current = source;
+  if (!String(current || '').includes('namespace')) return current;
 
   for (let pass = 0; pass < maxPasses; pass += 1) {
     let changed = false;
-    let out = '';
+    const parts = [];
+    let chunkStart = 0;
 
     for (let i = 0; i < current.length;) {
       const prev = i > 0 ? current[i - 1] : '';
       if (prev && isIdentChar(prev)) {
-        out += current[i];
         i += 1;
         continue;
       }
 
       if (current.slice(i, i + 9) !== 'namespace') {
-        out += current[i];
         i += 1;
         continue;
       }
 
       const after = current[i + 9] || '';
       if (after && isIdentChar(after)) {
-        out += current[i];
         i += 1;
         continue;
       }
@@ -296,7 +327,6 @@ function flattenSimpleNamespaces(source, maxPasses = 4) {
 
       if (current[j] === '=') {
         // namespace alias definition: keep as-is
-        out += current[i];
         i += 1;
         continue;
       }
@@ -309,26 +339,27 @@ function flattenSimpleNamespaces(source, maxPasses = 4) {
 
       while (j < current.length && /\s/.test(current[j])) j += 1;
       if (current[j] !== '{') {
-        out += current[i];
         i += 1;
         continue;
       }
 
       const close = findMatchingBrace(current, j);
       if (close < 0) {
-        out += current[i];
         i += 1;
         continue;
       }
 
       // Flatten one namespace layer by keeping only body content.
-      out += `${current.slice(j + 1, close)}\n`;
+      parts.push(current.slice(chunkStart, i));
+      parts.push(`${current.slice(j + 1, close)}\n`);
       i = close + 1;
+      chunkStart = i;
       changed = true;
     }
 
     if (!changed) return current;
-    current = out;
+    if (chunkStart < current.length) parts.push(current.slice(chunkStart));
+    current = parts.join('');
   }
 
   return current;
@@ -448,6 +479,7 @@ function inferClassNamespaceMap(source) {
 
 function inferFunctionNamespaceMap(source) {
   const map = new Map();
+  if (!String(source || '').includes('namespace')) return map;
   const text = String(source || '')
     .replace(/\/\*[\s\S]*?\*\//g, '')
     .replace(/\/\/.*$/gm, '');
@@ -459,17 +491,17 @@ function inferFunctionNamespaceMap(source) {
   const forbiddenHeads = new Set(['if', 'for', 'while', 'switch', 'catch', 'namespace']);
 
   for (let i = 0; i < text.length; i += 1) {
-    const remainder = text.slice(i);
-    const nsMatch = remainder.match(/^namespace\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{/);
-    if (nsMatch) {
-      namespaceStack.push(nsMatch[1]);
-      braceKinds.push('namespace');
-      i += nsMatch[0].length - 1;
-      statementStart = i + 1;
-      continue;
-    }
-
     const ch = text[i];
+    if (ch === 'n' && (i === 0 || !isIdentChar(text[i - 1]))) {
+      const nsMatch = text.slice(i, i + 128).match(/^namespace\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{/);
+      if (nsMatch) {
+        namespaceStack.push(nsMatch[1]);
+        braceKinds.push('namespace');
+        i += nsMatch[0].length - 1;
+        statementStart = i + 1;
+        continue;
+      }
+    }
     if (ch === ';') {
       statementStart = i + 1;
       continue;
@@ -1030,63 +1062,72 @@ function skipQuotedLiteral(text, i) {
 
 function stripClassLikeBlocks(segment) {
   const text = String(segment || '');
-  let out = '';
+  const parts = [];
+  let chunkStart = 0;
   for (let i = 0; i < text.length;) {
-    if (text[i] === '"' || text[i] === "'") {
+    const ch = text[i];
+    if (ch === '"' || ch === "'") {
       const next = skipQuotedLiteral(text, i);
-      out += text.slice(i, next);
       i = next;
       continue;
     }
-    const classMatch = text.slice(i).match(/^\s*(class|struct|union)\s+[A-Za-z_][A-Za-z0-9_]*[^\{]*\{/);
-    if (!classMatch) {
-      out += text[i];
-      i += 1;
-      continue;
+    const atWordStart = i === 0 || !/[A-Za-z0-9_]/.test(text[i - 1]);
+    if (atWordStart && (ch === 'c' || ch === 's' || ch === 'u')) {
+      const classMatch = text.slice(i, i + 512).match(/^(class|struct|union)\s+[A-Za-z_][A-Za-z0-9_]*[^\{]*\{/);
+      if (classMatch) {
+        const open = i + lastIndexOfChar(classMatch[0], '{');
+        const close = findMatchingBrace(text, open);
+        parts.push(text.slice(chunkStart, i));
+        if (close < 0) {
+          parts.push(text.slice(i));
+          chunkStart = text.length;
+          break;
+        }
+        parts.push('\n');
+        i = close + 1;
+        chunkStart = i;
+        continue;
+      }
     }
-    const offset = classMatch.index || 0;
-    out += text.slice(i, i + offset);
-    const open = i + offset + lastIndexOfChar(classMatch[0], '{');
-    const close = findMatchingBrace(text, open);
-    if (close < 0) {
-      // If malformed, keep original tail.
-      out += text.slice(i + offset);
-      break;
-    }
-    out += '\n';
-    i = close + 1;
+    i += 1;
   }
-  return out;
+  if (chunkStart < text.length) parts.push(text.slice(chunkStart));
+  return parts.join('');
 }
 
 function stripNamespaceBlocks(segment) {
   const text = String(segment || '');
-  let out = '';
+  const parts = [];
+  let chunkStart = 0;
   for (let i = 0; i < text.length;) {
-    if (text[i] === '"' || text[i] === "'") {
+    const ch = text[i];
+    if (ch === '"' || ch === "'") {
       const next = skipQuotedLiteral(text, i);
-      out += text.slice(i, next);
       i = next;
       continue;
     }
-    const nsMatch = text.slice(i).match(/^\s*namespace\s+[A-Za-z_][A-Za-z0-9_]*\s*\{/);
-    if (!nsMatch) {
-      out += text[i];
-      i += 1;
-      continue;
+    const atWordStart = i === 0 || !/[A-Za-z0-9_]/.test(text[i - 1]);
+    if (atWordStart && ch === 'n') {
+      const nsMatch = text.slice(i, i + 256).match(/^namespace\s+[A-Za-z_][A-Za-z0-9_]*\s*\{/);
+      if (nsMatch) {
+        const open = i + nsMatch[0].length - 1;
+        const close = findMatchingBrace(text, open);
+        parts.push(text.slice(chunkStart, i));
+        if (close < 0) {
+          parts.push(text.slice(i));
+          chunkStart = text.length;
+          break;
+        }
+        parts.push('\n');
+        i = close + 1;
+        chunkStart = i;
+        continue;
+      }
     }
-    const offset = nsMatch.index || 0;
-    out += text.slice(i, i + offset);
-    const open = i + offset + nsMatch[0].length - 1;
-    const close = findMatchingBrace(text, open);
-    if (close < 0) {
-      out += text.slice(i + offset);
-      break;
-    }
-    out += '\n';
-    i = close + 1;
+    i += 1;
   }
-  return out;
+  if (chunkStart < text.length) parts.push(text.slice(chunkStart));
+  return parts.join('');
 }
 
 function stripFunctionBlocks(segment) {
@@ -1975,10 +2016,11 @@ class SemanticAnalyzer {
   }
 
   extractClassInfo(node) {
-    const className = this.extractClassHeadName(node) || this.extractClassName(node);
-    if (!className) return null;
+    let className = this.extractClassHeadName(node);
+    if (!className || className.length === 0) className = this.extractClassName(node);
+    if (!className || className.length === 0) return null;
 
-    const cls = new ClassType(className);
+    const cls = createClassType(className);
     cls.namespacePath = [...this.namespaceStack];
     cls.defaultAccess = this.extractClassKey(node) === 'struct' ? 'public' : 'private';
 
@@ -2544,17 +2586,19 @@ class SemanticAnalyzer {
   text(node) {
     if (!node) return '';
     if (node.kind === 'terminal') return node.value || '';
-    const fragments = (node.children || [])
-      .map((child) => this.text(child))
-      .filter((text) => text.length > 0);
-    let out = '';
-    for (const fragment of fragments) {
-      if (out && /[A-Za-z0-9_]$/.test(out) && /^[A-Za-z0-9_]/.test(fragment)) {
-        out += ' ';
+    const children = node.children || [];
+    const parts = [];
+    let lastCh = '';
+    for (let i = 0; i < children.length; i += 1) {
+      const fragment = this.text(children[i]);
+      if (fragment.length === 0) continue;
+      if (lastCh && isIdentChar(lastCh) && isIdentChar(fragment[0])) {
+        parts.push(' ');
       }
-      out += fragment;
+      parts.push(fragment);
+      lastCh = fragment[fragment.length - 1];
     }
-    return out;
+    return parts.join('');
   }
 }
 
@@ -2596,7 +2640,7 @@ class SimpleAnalyzer {
       if (bodyEnd < 0) continue;
 
       const body = this.content.slice(bodyStart + 1, bodyEnd);
-      const cls = new ClassType(className);
+      const cls = createClassType(className);
       cls.defaultAccess = kind === 'struct' ? 'public' : 'private';
       if (baseName) {
         const clsBases = cls.bases;
@@ -4160,8 +4204,8 @@ class CppToCTranspiler {
               if (ptrParamNames.has(m[1])) return `${m[1]}->${m[2]}`;
               return m[0];
             });
-            expr = maiaReplaceCb(expr, /\b([A-Za-z_][A-Za-z0-9_]*)\b/g, (m, s) => {
-              if (m.index > 0 && (s[m.index - 1] === '.' || s[m.index - 1] === '>')) return m[0];
+            expr = maiaReplaceCb(expr, /\b([A-Za-z_][A-Za-z0-9_]*)\b/g, (m, s, absIdx) => {
+              if (absIdx > 0 && (s[absIdx - 1] === '.' || s[absIdx - 1] === '>')) return m[0];
               const id = m[1];
               if (paramNames.has(id)) return id;
               if (members.has(id)) {
@@ -4232,8 +4276,8 @@ class CppToCTranspiler {
             return m[0];
           });
           // Replace bare class member identifiers (own or inherited, not params, not after ->)
-          expr = maiaReplaceCb(expr, /\b([A-Za-z_][A-Za-z0-9_]*)\b/g, (m, s) => {
-            if (m.index > 0 && (s[m.index - 1] === '.' || s[m.index - 1] === '>')) return m[0];
+          expr = maiaReplaceCb(expr, /\b([A-Za-z_][A-Za-z0-9_]*)\b/g, (m, s, absIdx) => {
+            if (absIdx > 0 && (s[absIdx - 1] === '.' || s[absIdx - 1] === '>')) return m[0];
             const id = m[1];
             if (!allParamNames.has(id)) {
               const ref = resolveFieldRef(id);
@@ -6860,8 +6904,8 @@ class CppToCTranspiler {
           for (const assignment of operatorMethod.lowering.assignments || []) {
             let expr = String(assignment.expr || '').trim();
             expr = expr.replace(new RegExp(`\\b${paramName}\\.([A-Za-z_][A-Za-z0-9_]*)\\b`, 'g'), `${op.rightName}.$1`);
-            expr = maiaReplaceCb(expr, /\b([A-Za-z_][A-Za-z0-9_]*)\b/g, (m, s) => {
-              if (m.index > 0 && (s[m.index - 1] === '.' || s[m.index - 1] === '>')) return m[0];
+            expr = maiaReplaceCb(expr, /\b([A-Za-z_][A-Za-z0-9_]*)\b/g, (m, s, absIdx) => {
+              if (absIdx > 0 && (s[absIdx - 1] === '.' || s[absIdx - 1] === '>')) return m[0];
               const ident = m[1];
               if (ident === paramName) return ident;
               const memberName = String(ident || '').trim();
@@ -11212,9 +11256,12 @@ class CppToCTranspiler {
       };
       const rewrittenCalls = rewriteBalancedCalls(protectedSource);
       const knownFunctions = Array.isArray(allFns) ? allFns : [];
-      const rewrittenFunctionRefs = rewrittenCalls.replace(
+      const rewrittenFunctionRefs = maiaReplaceCb(
+        rewrittenCalls,
         /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b([A-Za-z_][A-Za-z0-9_]*)\b/g,
-        (token, functionName, offset, sourceText) => {
+        (m, sourceText, offset) => {
+          const token = m[0];
+          const functionName = m[1];
           if (!functionName) return token;
           const before = offset > 0 ? sourceText[offset - 1] : '';
           const after = sourceText.slice(offset + token.length);
@@ -11269,9 +11316,14 @@ class CppToCTranspiler {
       for (const line of srcLines) noteDeclaration(line);
 
       const out = srcLines.map((line) => {
-        const converted = String(line || '').replace(
+        const converted = maiaReplaceCb(
+          String(line || ''),
           /"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\/\/.*$|for\s*\(\s*((?:const\s+)?(?:int|double|float|long|short|char|bool))\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;]+);/g,
-          (match, typeName, name, initExpr) => {
+          (m) => {
+            const match = m[0];
+            const typeName = m[1];
+            const name = m[2];
+            const initExpr = m[3];
             if (!typeName) return match;
             const varName = String(name || '').trim();
             const normalizedType = String(typeName || '').trim();
@@ -11386,7 +11438,9 @@ class CppToCTranspiler {
     };
 
     while (rest.length > 0) {
-      const boundary = rest.search(/[=;]/);
+      const eqIdx = rest.indexOf('=');
+      const scIdx = rest.indexOf(';');
+      const boundary = (eqIdx >= 0 && scIdx >= 0) ? (eqIdx < scIdx ? eqIdx : scIdx) : (eqIdx >= 0 ? eqIdx : scIdx);
       const prefix = boundary < 0 ? '' : rest.slice(0, boundary).replace(/\s+/g, '');
       const declaration = declarationPrefixes.has(prefix);
       if (declaration && afterStatement) {
@@ -12290,8 +12344,10 @@ class Cpp98Compiler {
           const token = m[0];
           const helperCallName = m[1];
           if (!helperCallName) return token;
-          const mapped = localHelperAliasMap.get(helperCallName);
-          return mapped ? `${mapped}(` : token;
+          let mapped = '';
+          const rawMapped = localHelperAliasMap.get(helperCallName);
+          if (rawMapped) mapped = rawMapped;
+          return mapped.length > 0 ? `${mapped}(` : token;
         }
       );
     }
