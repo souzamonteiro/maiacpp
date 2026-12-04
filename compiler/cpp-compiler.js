@@ -8,6 +8,57 @@ const Parser = require('./cpp-parser');
 const { ParseTreeCollector, printTree } = require('./parse-tree-collector');
 const { CppPreprocessor } = require('./cpp-preprocessor');
 
+function lastIndexOfChar(text, ch) {
+  const s = String(text || '');
+  for (let i = s.length - 1; i >= 0; i -= 1) {
+    if (s[i] === ch) return i;
+  }
+  return -1;
+}
+
+function maiaReplaceCb(str, rx, cb) {
+  const s = String(str || '');
+  rx.lastIndex = 0;
+  const parts = [];
+  let last = 0;
+  let m;
+  while ((m = rx.exec(s)) !== null) {
+    parts.push(s.slice(last, m.index));
+    parts.push(String(cb(m, s)));
+    last = m.index + m[0].length;
+    if (m[0].length === 0) {
+      if (last >= s.length) break;
+      parts.push(s[last]);
+      last += 1;
+      rx.lastIndex = last;
+    }
+  }
+  if (last === 0 && parts.length === 0) return s;
+  parts.push(s.slice(last));
+  return parts.join('');
+}
+
+function maiaReplaceOnceCb(str, rx, cb) {
+  const s = String(str || '');
+  rx.lastIndex = 0;
+  const m = rx.exec(s);
+  if (!m) return s;
+  return `${s.slice(0, m.index)}${String(cb(m, s))}${s.slice(m.index + m[0].length)}`;
+}
+
+function maiaScanRx(str, rx, cb) {
+  const s = String(str || '');
+  rx.lastIndex = 0;
+  let m;
+  while ((m = rx.exec(s)) !== null) {
+    cb(m);
+    if (m[0].length === 0) {
+      if (m.index >= s.length) break;
+      rx.lastIndex = m.index + 1;
+    }
+  }
+}
+
 class Type {
   constructor(kind, name) {
     this.kind = kind;
@@ -17,21 +68,24 @@ class Type {
 
 class PointerType extends Type {
   constructor(base) {
-    super('pointer', `${base.name}*`);
+    super('pointer', 'pointer');
+    this.name = `${base.name}*`;
     this.base = base;
   }
 }
 
 class ReferenceType extends Type {
   constructor(base) {
-    super('reference', `${base.name}&`);
+    super('reference', 'reference');
+    this.name = `${base.name}&`;
     this.base = base;
   }
 }
 
 class ArrayType extends Type {
   constructor(base, size) {
-    super('array', `${base.name}[${size}]`);
+    super('array', 'array');
+    this.name = `${base.name}[${size}]`;
     this.base = base;
     this.size = size;
   }
@@ -46,12 +100,16 @@ class ClassType extends Type {
     this.constructors = [];
     this.destructor = null;
     this.hasVtable = false;
+    this.namespacePath = [];
+    this.localSourceName = null;
+    this.defaultAccess = 'private';
   }
 }
 
 class FunctionType extends Type {
   constructor(returnType, paramTypes) {
-    super('function', `${returnType.name}(${paramTypes.map((t) => t.name).join(',')})`);
+    super('function', 'function');
+    this.name = `${returnType.name}(${paramTypes.map((t) => t.name).join(',')})`;
     this.returnType = returnType;
     this.paramTypes = paramTypes;
   }
@@ -68,6 +126,7 @@ const BUILTIN_TYPES = {
   double: new Type('double', 'double'),
   void: new Type('void', 'void')
 };
+const BUILTIN_TYPE_NAMES = ['int', 'unsigned', 'long', 'short', 'char', 'bool', 'float', 'double', 'void'];
 
 const SymbolKind = {
   VARIABLE: 'variable',
@@ -676,7 +735,7 @@ function inferSimpleReturnCallFromBody(bodyText) {
 function inferSimpleVariadicIntSumFromBody(bodyText, params, isVariadic) {
   if (!isVariadic) return false;
   if (!Array.isArray(params) || params.length < 1) return false;
-  const countName = String(params[0]?.name || '').trim();
+  const countName = String((params[0] ? params[0].name : undefined) || '').trim();
   if (!countName) return false;
   const clean = cleanFunctionBodyText(bodyText);
   if (!/\bva_list\b/.test(clean)) return false;
@@ -871,8 +930,8 @@ function inferSimpleMethodCmpReturnFromBody(bodyText) {
     if (!/^[-+]?\d+$/.test(arg)) return null;
   }
 
-  const methodCall = leftExpr.match(new RegExp(`^${localName}\\.([A-Za-z_][A-Za-z0-9_]*)\\(\\)$`));
-  if (methodCall) {
+  const methodCall = leftExpr.match(/^([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\(\)$/);
+  if (methodCall && methodCall[1] === localName) {
     return {
       local: {
         type: ctorType,
@@ -881,7 +940,7 @@ function inferSimpleMethodCmpReturnFromBody(bodyText) {
       },
       access: {
         kind: 'method',
-        name: methodCall[1]
+        name: `${methodCall[2]}`
       },
       op,
       rhsValue,
@@ -890,8 +949,8 @@ function inferSimpleMethodCmpReturnFromBody(bodyText) {
     };
   }
 
-  const indexCall = leftExpr.match(new RegExp(`^${localName}\\[\\s*([-+]?\\d+)\\s*\\]\\s*\\+\\s*${localName}\\[\\s*([-+]?\\d+)\\s*\\]$`));
-  if (indexCall) {
+  const indexCall = leftExpr.match(/^([A-Za-z_][A-Za-z0-9_]*)\[\s*([-+]?\d+)\s*\]\s*\+\s*([A-Za-z_][A-Za-z0-9_]*)\[\s*([-+]?\d+)\s*\]$/);
+  if (indexCall && indexCall[1] === localName && indexCall[3] === localName) {
     return {
       local: {
         type: ctorType,
@@ -900,8 +959,8 @@ function inferSimpleMethodCmpReturnFromBody(bodyText) {
       },
       access: {
         kind: 'index_sum',
-        a: Number.parseInt(indexCall[1], 10) | 0,
-        b: Number.parseInt(indexCall[2], 10) | 0
+        a: Number.parseInt(`${indexCall[2]}`, 10) | 0,
+        b: Number.parseInt(`${indexCall[4]}`, 10) | 0
       },
       op,
       rhsValue,
@@ -987,7 +1046,7 @@ function stripClassLikeBlocks(segment) {
     }
     const offset = classMatch.index || 0;
     out += text.slice(i, i + offset);
-    const open = i + offset + classMatch[0].lastIndexOf('{');
+    const open = i + offset + lastIndexOfChar(classMatch[0], '{');
     const close = findMatchingBrace(text, open);
     if (close < 0) {
       // If malformed, keep original tail.
@@ -1018,7 +1077,7 @@ function stripNamespaceBlocks(segment) {
     }
     const offset = nsMatch.index || 0;
     out += text.slice(i, i + offset);
-    const open = i + offset + nsMatch[0].lastIndexOf('{');
+    const open = i + offset + nsMatch[0].length - 1;
     const close = findMatchingBrace(text, open);
     if (close < 0) {
       out += text.slice(i + offset);
@@ -1037,7 +1096,8 @@ function stripFunctionBlocks(segment) {
   let lastIndex = 0;
   let m;
   while ((m = fnRx.exec(text)) !== null) {
-    const open = m.index + m[0].lastIndexOf('{');
+    const mIndex = m.index | 0;
+    const open = mIndex + lastIndexOfChar(String(m[0] || ''), '{');
     const close = findMatchingBrace(text, open);
     if (close < 0) continue;
     out.push(text.slice(lastIndex, open));
@@ -1360,7 +1420,7 @@ function inferGlobalFunctions(source) {
       if (methodCall) {
         const obj = env.get(methodCall[1]);
         if (obj && obj.kind === 'object') return { kind: 'int', value: obj.value | 0 };
-        return { consumed: m[0].length, local: { name: m[1], type: 'int', initRaw: String(m[2] || '').trim() } };
+        return null;
       }
 
       const arrowMethod = expr.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*->\s*(get|value)\s*\(\s*\)$/);
@@ -1422,22 +1482,34 @@ function inferGlobalFunctions(source) {
         const left = evalExpr(plusSplit[0]);
         const right = evalExpr(plusSplit[1]);
         if (!left || !right || left.kind !== 'int' || right.kind !== 'int') return null;
-        return { kind: 'int', value: (left.value + right.value) | 0 };
+        const lv = left.value | 0;
+        const rv = right.value | 0;
+        return { kind: 'int', value: (lv + rv) | 0 };
       }
 
       const call = expr.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*\((.*)\)$/);
       if (call) {
         const callee = call[1];
-        const args = splitArgs(call[2]).map((arg) => evalExpr(arg));
+        const rawArgList = splitArgs(call[2]);
+        const args = [];
+        for (let ai = 0; ai < rawArgList.length; ai += 1) {
+          args.push(evalExpr(rawArgList[ai]));
+        }
         if (args.some((arg) => !arg)) return null;
         if (callee === 'add' && args.length === 2 && args.every((arg) => arg.kind === 'int')) {
-          return { kind: 'int', value: (args[0].value + args[1].value) | 0 };
+          const a0 = args[0].value | 0;
+          const a1 = args[1].value | 0;
+          return { kind: 'int', value: (a0 + a1) | 0 };
         }
         if (callee === 'multiply' && args.length === 2 && args.every((arg) => arg.kind === 'int')) {
           return { kind: 'int', value: Math.imul(args[0].value, args[1].value) };
         }
         if (callee === 'execute' && args.length === 3 && args[0].kind === 'int' && args[1].kind === 'int' && args[2].kind === 'fnref') {
-          if (args[2].value === 'add') return { kind: 'int', value: (args[0].value + args[1].value) | 0 };
+          if (args[2].value === 'add') {
+            const e0 = args[0].value | 0;
+            const e1 = args[1].value | 0;
+            return { kind: 'int', value: (e0 + e1) | 0 };
+          }
           if (args[2].value === 'multiply') return { kind: 'int', value: Math.imul(args[0].value, args[1].value) };
         }
       }
@@ -1623,7 +1695,8 @@ function inferGlobalFunctions(source) {
       if (['if', 'for', 'while', 'switch', 'catch'].includes(name)) continue;
       const params = parseParamList(fm[4]);
 
-      const open = fm.index + fm[0].lastIndexOf('{');
+      const fmIndex = fm.index | 0;
+      const open = fmIndex + lastIndexOfChar(String(fm[0] || ''), '{');
       const close = findMatchingBrace(plain, open);
       const bodyText = close > open ? plain.slice(open + 1, close) : '';
       const simpleReturnExpr = inferSimpleReturnExpr(bodyText, params);
@@ -1687,6 +1760,14 @@ class CEmitter {
     this.lines.push(`${'  '.repeat(this.level)}${text}`);
   }
 
+  indent() {
+    this.level += 1;
+  }
+
+  dedent() {
+    this.level -= 1;
+  }
+
   block(head, cb) {
     this.line(head);
     this.level += 1;
@@ -1716,7 +1797,7 @@ class SemanticAnalyzer {
     this.namespaceStack = [];
     this.functionBodyDepth = 0;
     this.localTypeScopes = [];
-    this.localClassNodes = new WeakMap();
+    this.localClassNodes = new Map();
     this.localTypeNames = new Set();
     this.localClassSerial = 0;
     this.sourceIdentifiers = new Set(this.findAllTerminals(parseTree, 'Identifier').map(node => node.value));
@@ -1928,7 +2009,8 @@ class SemanticAnalyzer {
       const nameNode = this.findFirstNonterminal(spec, 'className');
       const baseName = this.text(nameNode).trim();
       if (!baseName) continue;
-      cls.bases.push({
+      const clsBases = cls.bases;
+      clsBases.push({
         name: baseName,
         access: (this.text(accessNode).trim() || 'public').toLowerCase()
       });
@@ -2027,7 +2109,8 @@ class SemanticAnalyzer {
     }
   }
 
-  extractDeclaratorType(specifiersNode, declaratorNode, qualifierNode = specifiersNode) {
+  extractDeclaratorType(specifiersNode, declaratorNode, qualifierNode = null) {
+    if (!qualifierNode) qualifierNode = specifiersNode;
     const base = this.text(specifiersNode).trim();
     const ptr = this.extractPointerSuffix(declaratorNode);
     const normalized = normalizeTypeText(`${base} ${ptr}`.trim());
@@ -2048,13 +2131,13 @@ class SemanticAnalyzer {
 
   extractPointerSuffix(node) {
     if (!node) return '';
-    let out = '';
+    const parts = [];
     const collectPrefix = (current) => {
       if (!current || current.kind !== 'nonterminal') return;
       if (current.name === 'pointer' || current.name === 'ptrOperator') {
         const stars = this.findAllTerminals(current, 'TOKEN__2A_').length;
         const refs = this.findAllTerminals(current, 'TOKEN__26_').length;
-        out += '*'.repeat(stars) + '&'.repeat(refs);
+        parts.push('*'.repeat(stars) + '&'.repeat(refs));
         return;
       }
       for (const child of current.children || []) {
@@ -2063,6 +2146,7 @@ class SemanticAnalyzer {
       }
     };
     collectPrefix(node);
+    let out = parts.join('');
     if (!out) {
       for (const child of node.children || []) {
         if (child && child.kind === 'nonterminal' && child.name === 'directDeclarator') break;
@@ -2261,7 +2345,7 @@ class SemanticAnalyzer {
     let moduleName = '';
     let fieldName = '';
     for (const attribute of this.findAllNonterminals(declaration, 'attribute')) {
-      const attributeName = this.findFirstTerminal(attribute, 'Identifier')?.value;
+      const attributeName = ((function(__v){return __v ? __v.value : undefined;})(this.findFirstTerminal(attribute, 'Identifier')));
       if (attributeName !== 'import_module' && attributeName !== 'import_name') continue;
       const argumentList = this.findDirectChildNonterminal(attribute, 'attributeArgumentList');
       const literal = this.findFirstTerminal(argumentList, 'StringLiteral');
@@ -2311,7 +2395,7 @@ class SemanticAnalyzer {
     const declarator = this.findDirectChildNonterminal(declaration, 'declarator')
       || this.findDirectChildNonterminal(item, 'declarator');
     const direct = this.findDirectChildNonterminal(declarator, 'directDeclarator');
-    if (!(direct?.children || []).some((child) => child.name === 'directDeclaratorSuffix'
+    if (!((direct ? direct.children : undefined) || []).some((child) => child.name === 'directDeclaratorSuffix'
       && this.findDirectChildNonterminal(child, 'parameterDeclarationClause'))) return null;
     const specifiers = this.findDirectChildNonterminal(declaration, 'declarationSpecifiers');
     if (this.findAllTerminals(specifiers, 'TOKEN_typedef').length) return null;
@@ -2483,7 +2567,9 @@ class SimpleAnalyzer {
     const classes = this.extractClasses();
     const functions = inferGlobalFunctions(this.content);
     const symbols = new SymbolTable();
-    for (const [className, cls] of classes) {
+    for (const _entry_1 of classes) {
+      const className = _entry_1[0];
+      const cls = _entry_1[1];
       symbols.define(className, new Symbol(SymbolKind.CLASS, className, cls));
     }
     for (const fn of functions) {
@@ -2513,7 +2599,8 @@ class SimpleAnalyzer {
       const cls = new ClassType(className);
       cls.defaultAccess = kind === 'struct' ? 'public' : 'private';
       if (baseName) {
-        cls.bases.push({ name: baseName, access: 'public' });
+        const clsBases = cls.bases;
+        clsBases.push({ name: baseName, access: 'public' });
       }
 
       this.parseClassBody(body, cls);
@@ -2556,8 +2643,8 @@ class SimpleAnalyzer {
     }
     sections.push({ access: currentAccess, text: normalized.slice(cursor) });
 
-    const ctorRegex = new RegExp(`(?:explicit\\s+)?${cls.name}\\s*\\(([^)]*)\\)\\s*(?::\\s*([^{};]*))?\\s*\\{([\\s\\S]*?)\\}`, 'g');
-    const dtorRegex = new RegExp(`(?:virtual\\s+)?~${cls.name}\\s*\\(([^)]*)\\)\\s*\\{[\\s\\S]*?\\}`, 'g');
+    const ctorPattern = `(?:explicit\\s+)?${cls.name}\\s*\\(([^)]*)\\)\\s*(?::\\s*([^{};]*))?\\s*\\{([\\s\\S]*?)\\}`;
+    const dtorPattern = `(?:virtual\\s+)?~${cls.name}\\s*\\(([^)]*)\\)\\s*\\{[\\s\\S]*?\\}`;
     const methodRegex = /(virtual\s+)?([A-Za-z_][A-Za-z0-9_:<>\s\*&]+?)\s+([A-Za-z_][A-Za-z0-9_]*|operator\s*(?:\[\s*\]|==|!=|<=|>=|&&|\|\||\+\+|--|->|\+=|-=|\*=|\/=|%=|\^=|&=|\|=|<<=|>>=|<<|>>|\+|-|\*|\/|%|\^|&|\||~|!|<|>|=|,))\s*\(([^)]*)\)\s*(const)?\s*(?:\{(?:[^{}]|\{[^{}]*\})*\}|;)/g;
     const arrayMemberRegex = /([A-Za-z_][A-Za-z0-9_:<>\s\*&]+?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*([^\]]+)\s*\]\s*(?:=[^;]+)?;/g;
     const memberRegex = /([A-Za-z_][A-Za-z0-9_:<>\s\*&]+?)\s+([A-Za-z_][A-Za-z0-9_]*(?:\s*\[[^\]]+\])?)\s*(?:=[^;]+)?;/g;
@@ -2567,6 +2654,7 @@ class SimpleAnalyzer {
       const text = sections[s].text;
       let fm;
 
+      const ctorRegex = new RegExp(ctorPattern, 'g');
       while ((fm = ctorRegex.exec(text)) !== null) {
         const params = this.parseParams(fm[1]);
         cls.constructors.push({
@@ -2576,13 +2664,12 @@ class SimpleAnalyzer {
           access
         });
       }
-      ctorRegex.lastIndex = 0;
 
+      const dtorRegex = new RegExp(dtorPattern, 'g');
       const dtor = dtorRegex.exec(text);
       if (dtor) {
         cls.destructor = { name: `~${cls.name}`, params: [], access };
       }
-      dtorRegex.lastIndex = 0;
 
       while ((fm = methodRegex.exec(text)) !== null) {
         const isVirtual = !!fm[1];
@@ -2609,8 +2696,8 @@ class SimpleAnalyzer {
       methodRegex.lastIndex = 0;
 
       const textWithoutMethods = text
-        .replace(ctorRegex, '\n')
-        .replace(dtorRegex, '\n')
+        .replace(new RegExp(ctorPattern, 'g'), '\n')
+        .replace(new RegExp(dtorPattern, 'g'), '\n')
         .replace(methodRegex, '\n');
 
       while ((fm = arrayMemberRegex.exec(textWithoutMethods)) !== null) {
@@ -2956,13 +3043,15 @@ class CppToCTranspiler {
     this.emitLoweringDiagnostics = options.emitLoweringDiagnostics !== false;
     this.enumValueMap = extractSimpleEnumValues(options.source || '');
     this.knownTypeNames = new Set([
-      ...Object.keys(BUILTIN_TYPES),
+      ...BUILTIN_TYPE_NAMES,
       ...Array.from((analysis && analysis.classes) ? analysis.classes.keys() : []),
       ...Array.from((analysis && analysis.typeAliases) ? analysis.typeAliases.keys() : []),
       ...Array.from((analysis && analysis.enums) ? analysis.enums.values() : []).map((value) => value.name).filter(Boolean),
       ...this.extractFunctionPointerTypedefNames(options.source || ''),
       ...this.extractBuiltinTypedefNames(options.source || '')
     ]);
+    this.localTypeBindings = null;
+    this.localValueNames = null;
   }
 
   transpile() {
@@ -3021,29 +3110,48 @@ class CppToCTranspiler {
 
   findLocalDeclaratorNames(body) {
     const names = new Set();
-    const visit = (node) => {
-      if (!node) return;
+    if (!body) return names;
+    const stack = [body];
+    while (stack.length > 0) {
+      const node = stack.pop();
+      if (!node) continue;
       if (node.name === 'initDeclarator') {
         const declarator = (node.children || []).find((child) => child && child.name === 'declarator');
-        const collect = (current) => {
-          if (!current) return;
-          if (current.name === 'declaratorId') {
-            const terminals = [];
-            const flatten = (part) => {
-              if (part.kind === 'terminal') terminals.push(part.value);
-              else for (const child of part.children || []) flatten(child);
-            };
-            flatten(current);
-            names.add(terminals.join(''));
-            return;
+        if (declarator) {
+          const cStack = [declarator];
+          while (cStack.length > 0) {
+            const current = cStack.pop();
+            if (!current) continue;
+            if (current.name === 'declaratorId') {
+              const terminals = [];
+              const fStack = [current];
+              while (fStack.length > 0) {
+                const part = fStack.pop();
+                if (!part) continue;
+                if (part.kind === 'terminal') {
+                  terminals.push(part.value);
+                } else {
+                  const pChildren = part.children || [];
+                  for (let pi = pChildren.length - 1; pi >= 0; pi--) {
+                    fStack.push(pChildren[pi]);
+                  }
+                }
+              }
+              names.add(terminals.join(''));
+              continue;
+            }
+            const cChildren = current.children || [];
+            for (let ci = cChildren.length - 1; ci >= 0; ci--) {
+              cStack.push(cChildren[ci]);
+            }
           }
-          for (const child of current.children || []) collect(child);
-        };
-        collect(declarator);
+        }
       }
-      for (const child of node.children || []) visit(child);
-    };
-    visit(body);
+      const nChildren = node.children || [];
+      for (let ni = nChildren.length - 1; ni >= 0; ni--) {
+        stack.push(nChildren[ni]);
+      }
+    }
     return names;
   }
 
@@ -3077,7 +3185,8 @@ class CppToCTranspiler {
           const shadowed = currentFunction && (
             (currentFunction.params || []).some((param) => param.name === name)
             || this.findLocalDeclaratorNames(currentFunction.bodyAst).has(name));
-          const targets = (this.analysis.functions || []).filter((candidate) => candidate.name === name);
+          const allFns = this.analysis.functions || [];
+          const targets = allFns.filter((candidate) => candidate.name === name);
           if (!shadowed && targets.length === 1) {
             const target = targets[0];
             if (target.cLinkage) return target.name;
@@ -3093,16 +3202,17 @@ class CppToCTranspiler {
             .map((terminal) => terminal.value)
             .join('::');
           const argumentList = directChild(callSuffix, 'argumentExpressionList');
-          const argumentsAst = (argumentList?.children || []).filter((child) =>
+          const argumentsAst = ((argumentList ? argumentList.children : undefined) || []).filter((child) =>
             child && child.kind === 'nonterminal' && child.name === 'assignmentExpression');
           const renderedArgs = argumentsAst.map(render);
           if (renderedArgs.some((argument) => argument === null)) return null;
-          const candidates = (this.analysis.functions || []).filter((candidate) => {
+          const allFnsForCall = this.analysis.functions || [];
+          const candidates = allFnsForCall.filter((candidate) => {
             if (candidate.name !== identifierText) return false;
             const params = candidate.params || [];
             return params.length === argumentsAst.length
               || (argumentsAst.length === 0 && params.length === 1
-                && normalizeTypeText(params[0]?.type || '') === 'void');
+                && normalizeTypeText((params[0] ? params[0].type : undefined) || '') === 'void');
           });
           let callee = identifierText;
           if (candidates.length === 1) {
@@ -3507,7 +3617,7 @@ class CppToCTranspiler {
 
     const ptrMatch = normalized.match(/(\*+)$/);
     const ptrSuffix = ptrMatch ? ptrMatch[1] : '';
-    const rawBase = ptrSuffix ? normalized.slice(0, -ptrSuffix.length).trim() : normalized;
+    const rawBase = ptrSuffix.length > 0 ? normalized.slice(0, -ptrSuffix.length).trim() : normalized;
     let base = rawBase
       .replace(/\b(?:static|extern|inline|virtual|friend|constexpr|mutable)\b/g, ' ')
       .replace(/\s+/g, ' ')
@@ -3519,7 +3629,7 @@ class CppToCTranspiler {
     if (!base) return 'void*';  // unknown empty base → opaque pointer
 
     const builtinWords = new Set(['signed', 'unsigned', 'short', 'long', 'int', 'char', 'float', 'double', 'void']);
-    const baseWords = base.split(/\s+/).filter(Boolean);
+    const baseWords = base.split(' ').filter(Boolean);
     const isBuiltinPhrase = baseWords.length > 0 && baseWords.every((word) => builtinWords.has(word));
     const safePtrSuffix = ptrSuffix;
     const structTypeMatch = base.match(/^struct\s+([A-Za-z_][A-Za-z0-9_]*)$/);
@@ -3530,7 +3640,7 @@ class CppToCTranspiler {
       return `${constPointee ? 'const ' : ''}${base}${safePtrSuffix}`;
     }
 
-    if (safePtrSuffix) return `void*`;
+    if (safePtrSuffix.length > 0) return `void*`;
     return 'int';
   }
 
@@ -3543,20 +3653,28 @@ class CppToCTranspiler {
   }
 
   emitClassForwardDeclarations() {
-    for (const [name] of this.analysis.classes) this.em.line(`typedef struct ${name} ${name};`);
+    for (const _entry_12 of this.analysis.classes) {
+      const name = _entry_12[0];
+      this.em.line(`typedef struct ${name} ${name};`);
+    }
     if (this.analysis.classes.size) this.em.line();
   }
 
   emitClassDefinitions() {
     let id = 1;
-    for (const [name] of this.analysis.classes) {
+    for (const _entry_2 of this.analysis.classes) {
+      const name = _entry_2[0];
       this.em.line(`#define EXC_${name} ${id++}`);
     }
     if (this.analysis.classes.size) this.em.line();
 
-    for (const [name, cls] of this.analysis.classes) {
+    for (const _entry_3 of this.analysis.classes) {
+
+      const name = _entry_3[0];
+
+      const cls = _entry_3[1];
       this.em.line(`struct ${name} {`);
-      this.em.level += 1;
+      this.em.indent();
       let hasPayload = false;
       for (const base of cls.bases) {
         // Strip template parameters (e.g. basic_streambuf<char> → basic_streambuf)
@@ -3598,14 +3716,16 @@ class CppToCTranspiler {
       if (!hasPayload) {
         this.em.line('int __dummy;');
       }
-      this.em.level -= 1;
+      this.em.dedent();
       this.em.line('};');
       this.em.line();
     }
   }
 
   emitClasses() {
-    for (const [name, cls] of this.analysis.classes) {
+    for (const _entry_4 of this.analysis.classes) {
+      const name = _entry_4[0];
+      const cls = _entry_4[1];
       const nsPath = Array.isArray(cls.namespacePath) ? cls.namespacePath : [];
       const ctorDeclSet = new Set();
       if (cls.constructors.length === 0) {
@@ -3635,7 +3755,7 @@ class CppToCTranspiler {
           if (!t || t.endsWith('*') || BUILTIN_TYPES[t] || this.knownTypeNames.has(t)) return null;
           return 'void*';
         });
-        const paramsText = this.formatParams(methodParams, true, false, templateOverrides.some(Boolean) ? templateOverrides : null);
+        const paramsText = this.formatParams(methodParams, true, false, templateOverrides.some((v) => Boolean(v)) ? templateOverrides : null);
         const methodReturnType = method.returnType;
         this.em.line(`${this.sanitizeTypeForC(methodReturnType)} ${methodMangled}(${name}* self${paramsText ? `, ${paramsText}` : ''});`);
       }
@@ -3710,16 +3830,16 @@ class CppToCTranspiler {
   }
 
   formatGlobalFunctionParams(fn) {
-    const params = Array.isArray(fn?.params) ? fn.params : [];
-    const defaultText = this.formatParams(params, true, Boolean(fn?.isVariadic));
-    if (String(fn?.name || '') !== 'main') return defaultText;
+    const params = Array.isArray((fn ? fn.params : undefined)) ? fn.params : [];
+    const defaultText = this.formatParams(params, true, Boolean((fn ? fn.isVariadic : undefined)));
+    if (String((fn ? fn.name : undefined) || '') !== 'main') return defaultText;
 
-    const sourceText = String(this.options?.source || '');
+    const sourceText = String((this.options ? this.options.source : undefined) || '');
     const usesArgv = /\bargv\s*\[/.test(sourceText);
     const usesEnv = /\benv\b/.test(sourceText);
     if (!usesArgv) return defaultText;
 
-    const argcName = String(params[0]?.name || 'argc').trim() || 'argc';
+    const argcName = String((params[0] ? params[0].name : undefined) || 'argc').trim() || 'argc';
     const envName = usesEnv ? 'env' : 'p3';
     return `int ${argcName}, char** argv${usesEnv ? `, char** ${envName}` : ''}`;
   }
@@ -3731,13 +3851,13 @@ class CppToCTranspiler {
       if (Array.isArray(cls.members) && cls.members.some((m) => m && m.name === fname)) {
         return `self->${fname}`;
       }
-      const classes = this.analysis?.classes;
+      const classes = (this.analysis ? this.analysis.classes : undefined);
       if (classes instanceof Map && Array.isArray(cls.bases) && cls.bases.length > 0) {
         for (const base of cls.bases) {
           const baseName = String(base && base.name || '').trim();
           if (!baseName || !classes.has(baseName)) continue;
           const baseCls = classes.get(baseName);
-          if (Array.isArray(baseCls?.members) && baseCls.members.some((m) => m && m.name === fname)) {
+          if (Array.isArray((baseCls ? baseCls.members : undefined)) && baseCls.members.some((m) => m && m.name === fname)) {
             return `self->__base.${fname}`;
           }
         }
@@ -3750,9 +3870,9 @@ class CppToCTranspiler {
       const ctorName = mangle('init', [], name, nsPath);
       ctorDefSet.add(ctorName);
       this.em.line(`void ${ctorName}(${name}* self) {`);
-      this.em.level += 1;
+      this.em.indent();
       this.em.line('(void)self;');
-      this.em.level -= 1;
+      this.em.dedent();
       this.em.line('}');
       this.em.line();
     }
@@ -3765,10 +3885,10 @@ class CppToCTranspiler {
       if (ctorDefSet.has(ctorName)) continue;
       ctorDefSet.add(ctorName);
       this.em.line(`void ${ctorName}(${name}* self${paramsText ? `, ${paramsText}` : ''}) {`);
-      this.em.level += 1;
+      this.em.indent();
       this.em.line('(void)self;');
       let emittedCtorLowering = false;
-      const classes = this.analysis?.classes;
+      const classes = (this.analysis ? this.analysis.classes : undefined);
       const isBaseName = (memberName) => {
         const mn = String(memberName || '').trim();
         return classes instanceof Map && Array.isArray(cls.bases) && cls.bases.some((b) => String(b && b.name || '').trim() === mn);
@@ -3776,10 +3896,10 @@ class CppToCTranspiler {
       const emitBaseCtorCall = (baseName, paramsList) => {
         // Emit: BaseName_init__types((BaseName*)self, params...)
         const baseCls = classes instanceof Map ? classes.get(baseName) : null;
-        const baseNsPath = baseCls?.namespacePath || [];
+        const baseNsPath = (baseCls ? baseCls.namespacePath : undefined) || [];
         const baseCtorSigTypes = paramsList.map((p) => {
           const matchParam = (ctor.params || []).find((cp) => cp && cp.name === p);
-          return { kind: this.typeKindFromText(matchParam?.type || 'int'), name: matchParam?.type || 'int' };
+          return { kind: this.typeKindFromText((matchParam ? matchParam.type : undefined) || 'int'), name: (matchParam ? matchParam.type : undefined) || 'int' };
         });
         const baseMangled = mangle('init', baseCtorSigTypes, baseName, baseNsPath);
         const argsText = paramsList.length > 0 ? `, ${paramsList.join(', ')}` : '';
@@ -3798,10 +3918,10 @@ class CppToCTranspiler {
         const baseName = ctor.lowering.baseName;
         const argNames = ctor.lowering.argNames || [];
         const baseCls = classes instanceof Map ? classes.get(baseName) : null;
-        const baseNsPath = baseCls?.namespacePath || [];
+        const baseNsPath = (baseCls ? baseCls.namespacePath : undefined) || [];
         const baseCtorSigTypes = argNames.map((pName) => {
           const matchParam = (ctor.params || []).find((cp) => cp && cp.name === pName);
-          return { kind: this.typeKindFromText(matchParam?.type || 'int'), name: matchParam?.type || 'int' };
+          return { kind: this.typeKindFromText((matchParam ? matchParam.type : undefined) || 'int'), name: (matchParam ? matchParam.type : undefined) || 'int' };
         });
         const baseMangled = mangle('init', baseCtorSigTypes, baseName, baseNsPath);
         const argsText = argNames.length > 0 ? `, ${argNames.join(', ')}` : '';
@@ -3819,16 +3939,16 @@ class CppToCTranspiler {
         emittedCtorLowering = true;
       } else if (!emittedCtorLowering
         && ctorParams.length === 1
-        && ([name, `${name}*`].includes(normalizeTypeText(ctorParams[0]?.type || '')))) {
-        const sourceName = String(ctorParams[0]?.name || 'other').trim();
+        && ([name, `${name}*`].includes(normalizeTypeText((ctorParams[0] ? ctorParams[0].type : undefined) || '')))) {
+        const sourceName = String((ctorParams[0] ? ctorParams[0].name : undefined) || 'other').trim();
         if (sourceName) {
-          const sourceIsPointer = normalizeTypeText(ctorParams[0]?.type || '') === `${name}*`;
+          const sourceIsPointer = normalizeTypeText((ctorParams[0] ? ctorParams[0].type : undefined) || '') === `${name}*`;
           const sourceRef = sourceIsPointer ? `${sourceName}->` : `${sourceName}.`;
           if (Array.isArray(cls.bases) && cls.bases.length > 0) {
             this.em.line(`self->__base = ${sourceRef}__base;`);
           }
           for (const member of (cls.members || [])) {
-            const memberName = String(member?.name || '').trim();
+            const memberName = String((member ? member.name : undefined) || '').trim();
             if (!memberName || memberName.includes('[')) continue;
             this.em.line(`self->${memberName} = ${sourceRef}${memberName};`);
           }
@@ -3837,20 +3957,20 @@ class CppToCTranspiler {
       }
       for (let i = 0; i < ctorParams.length; i += 1) {
         const pname = ctorParams[i].name;
-        const usedInBase = ctor.lowering?.kind === 'base_ctor_init' && (ctor.lowering.argNames || []).includes(pname);
-        if (!emittedCtorLowering || (pname !== ctor.lowering?.param && !usedInBase)) {
+        const usedInBase = (ctor.lowering ? ctor.lowering.kind : undefined) === 'base_ctor_init' && (ctor.lowering.argNames || []).includes(pname);
+        if (!emittedCtorLowering || (pname !== (ctor.lowering ? ctor.lowering.param : undefined) && !usedInBase)) {
           this.em.line(`(void)${pname};`);
         }
       }
-      this.em.level -= 1;
+      this.em.dedent();
       this.em.line('}');
       this.em.line();
     }
 
     this.em.line(`void ${mangle('destroy', [], name, nsPath)}(${name}* self) {`);
-    this.em.level += 1;
+    this.em.indent();
     this.em.line('(void)self;');
-    this.em.level -= 1;
+    this.em.dedent();
     this.em.line('}');
     this.em.line();
 
@@ -3864,10 +3984,10 @@ class CppToCTranspiler {
         if (!t || t.endsWith('*') || BUILTIN_TYPES[t] || this.knownTypeNames.has(t)) return null;
         return 'void*';
       });
-      const paramsText = this.formatParams(methodParams, true, false, templateOverrides.some(Boolean) ? templateOverrides : null);
+      const paramsText = this.formatParams(methodParams, true, false, templateOverrides.some((v) => Boolean(v)) ? templateOverrides : null);
       const methodReturnType = method.returnType;
       this.em.line(`${this.sanitizeTypeForC(methodReturnType)} ${methodMangled}(${name}* self${paramsText ? `, ${paramsText}` : ''}) {`);
-      this.em.level += 1;
+      this.em.indent();
       this.em.line('(void)self;');
       let emittedMethodLowering = false;
       const loweredReturnType = this.sanitizeTypeForC(methodReturnType);
@@ -3884,15 +4004,15 @@ class CppToCTranspiler {
         const nameRef = resolveFieldRef('name');
         const argName = String((method.params[0] && method.params[0].name) || 'other');
         if (nameRef) {
-          const classesMap = this.analysis?.classes instanceof Map ? this.analysis.classes : null;
+          const classesMap = (this.analysis ? this.analysis.classes : undefined) instanceof Map ? this.analysis.classes : null;
           const findGetNameOwner = (className, seen = new Set()) => {
             const cn = String(className || '').trim();
             if (!cn || !classesMap || seen.has(cn) || !classesMap.has(cn)) return null;
             seen.add(cn);
             const targetCls = classesMap.get(cn);
-            if (Array.isArray(targetCls?.methods) && targetCls.methods.some((m) => m && m.name === 'getName')) return cn;
-            for (const base of (targetCls?.bases || [])) {
-              const owner = findGetNameOwner(String(base?.name || '').trim(), seen);
+            if (Array.isArray((targetCls ? targetCls.methods : undefined)) && targetCls.methods.some((m) => m && m.name === 'getName')) return cn;
+            for (const base of ((targetCls ? targetCls.bases : undefined) || [])) {
+              const owner = findGetNameOwner(String((base ? base.name : undefined) || '').trim(), seen);
               if (owner) return owner;
             }
             return null;
@@ -3978,9 +4098,9 @@ class CppToCTranspiler {
           if (isParam || isMember) {
             const lhs = isMember ? `self->${v}` : v;
             this.em.line(`if (${lhs} ${method.lowering.op} ${method.lowering.rhsValue | 0}) {`);
-            this.em.level += 1;
+            this.em.indent();
             this.em.line(`return ${method.lowering.thenValue | 0};`);
-            this.em.level -= 1;
+            this.em.dedent();
             this.em.line('}');
             this.em.line(`return ${method.lowering.elseValue | 0};`);
             emittedMethodLowering = true;
@@ -3992,9 +4112,9 @@ class CppToCTranspiler {
           const isParam = (method.params || []).some((p) => p && p.name === v);
           if (isParam) {
             this.em.line(`if (strcmp(${v}, "${method.lowering.rhsValue}") == 0) {`);
-            this.em.level += 1;
+            this.em.indent();
             this.em.line(`return ${method.lowering.op === '==' ? (method.lowering.thenValue | 0) : (method.lowering.elseValue | 0)};`);
-            this.em.level -= 1;
+            this.em.dedent();
             this.em.line('}');
             this.em.line(`return ${method.lowering.op === '==' ? (method.lowering.elseValue | 0) : (method.lowering.thenValue | 0)};`);
             emittedMethodLowering = true;
@@ -4036,11 +4156,13 @@ class CppToCTranspiler {
           );
           const rewriteExpr = (rawExpr) => {
             let expr = String(rawExpr || '').trim();
-            expr = expr.replace(/\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)\b/g, (m, obj, field) => {
-              if (ptrParamNames.has(obj)) return `${obj}->${field}`;
-              return m;
+            expr = maiaReplaceCb(expr, /\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)\b/g, (m) => {
+              if (ptrParamNames.has(m[1])) return `${m[1]}->${m[2]}`;
+              return m[0];
             });
-            expr = expr.replace(/(?<![.>])\b([A-Za-z_][A-Za-z0-9_]*)\b/g, (m, id) => {
+            expr = maiaReplaceCb(expr, /\b([A-Za-z_][A-Za-z0-9_]*)\b/g, (m, s) => {
+              if (m.index > 0 && (s[m.index - 1] === '.' || s[m.index - 1] === '>')) return m[0];
+              const id = m[1];
               if (paramNames.has(id)) return id;
               if (members.has(id)) {
                 const ref = resolveFieldRef(id);
@@ -4089,9 +4211,9 @@ class CppToCTranspiler {
         const memberRef = resolveFieldRef(method.lowering.member);
         if (paramNames.has(method.lowering.param) && memberRef) {
           this.em.line(`if (${method.lowering.param} ${method.lowering.leftOp} ${method.lowering.leftValue | 0} && ${method.lowering.param} ${method.lowering.rightOp} ${method.lowering.rightValue | 0}) {`);
-          this.em.level += 1;
+          this.em.indent();
           this.em.line(`${memberRef} = ${method.lowering.param};`);
-          this.em.level -= 1;
+          this.em.dedent();
           this.em.line('}');
           emittedMethodLowering = true;
         }
@@ -4105,17 +4227,19 @@ class CppToCTranspiler {
           );
           let expr = method.lowering.expr;
           // Replace param.field (pointer params) -> param->field
-          expr = expr.replace(/\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)\b/g, (m, obj, field) => {
-            if (ptrParamNames.has(obj)) return `${obj}->${field}`;
-            return m;
+          expr = maiaReplaceCb(expr, /\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)\b/g, (m) => {
+            if (ptrParamNames.has(m[1])) return `${m[1]}->${m[2]}`;
+            return m[0];
           });
           // Replace bare class member identifiers (own or inherited, not params, not after ->)
-          expr = expr.replace(/(?<![.>])\b([A-Za-z_][A-Za-z0-9_]*)\b/g, (m, id) => {
+          expr = maiaReplaceCb(expr, /\b([A-Za-z_][A-Za-z0-9_]*)\b/g, (m, s) => {
+            if (m.index > 0 && (s[m.index - 1] === '.' || s[m.index - 1] === '>')) return m[0];
+            const id = m[1];
             if (!allParamNames.has(id)) {
               const ref = resolveFieldRef(id);
               if (ref) return ref;
             }
-            return m;
+            return m[0];
           });
           this.em.line(`return ${expr};`);
           emittedMethodLowering = true;
@@ -4135,14 +4259,14 @@ class CppToCTranspiler {
       if (!emittedMethodLowering
         && (method.name === 'operator=' || method.name === 'operator_assign')
         && methodParams.length === 1
-        && normalizeTypeText(methodParams[0]?.type || '') === `${name}*`) {
-        const sourceName = String(methodParams[0]?.name || 'other').trim();
+        && normalizeTypeText((methodParams[0] ? methodParams[0].type : undefined) || '') === `${name}*`) {
+        const sourceName = String((methodParams[0] ? methodParams[0].name : undefined) || 'other').trim();
         if (sourceName) {
           if (Array.isArray(cls.bases) && cls.bases.length > 0) {
             this.em.line(`self->__base = ${sourceName}->__base;`);
           }
           for (const member of (cls.members || [])) {
-            const memberName = String(member?.name || '').trim();
+            const memberName = String((member ? member.name : undefined) || '').trim();
             if (!memberName || memberName.includes('[')) continue;
             this.em.line(`self->${memberName} = ${sourceName}->${memberName};`);
           }
@@ -4168,7 +4292,7 @@ class CppToCTranspiler {
             params: method.params,
             bodyText
           };
-          const lowered = this.lowerCStyleFunctionBody(fnLike, this.analysis?.functions || []);
+          const lowered = this.lowerCStyleFunctionBody(fnLike, (this.analysis ? this.analysis.functions : undefined) || []);
           if (lowered && Array.isArray(lowered.lines) && lowered.lines.length > 0) {
             for (const line of lowered.lines) this.em.line(line);
             emittedMethodLowering = true;
@@ -4177,14 +4301,14 @@ class CppToCTranspiler {
       }
 
       for (let i = 0; i < methodParams.length; i += 1) {
-        if (!emittedMethodLowering || methodParams[i].name !== method.lowering?.indexParam) {
+        if (!emittedMethodLowering || methodParams[i].name !== (method.lowering ? method.lowering.indexParam : undefined)) {
           this.em.line(`(void)${methodParams[i].name};`);
         }
       }
       if (!emittedMethodLowering && method.returnType !== 'void') {
         this.em.line(`return (${loweredReturnType})0;`);
       }
-      this.em.level -= 1;
+      this.em.dedent();
       this.em.line('}');
       this.em.line();
     }
@@ -4337,9 +4461,17 @@ class CppToCTranspiler {
       if (localClass) this.localTypeBindings.set(localClass.localSourceName, localClass.name);
       const typeName = localClass ? localClass.name
         : collectTerminals(typeSpecifier || specifiers).map((terminal) => terminal.value).join(' ').trim();
-      const qualifierTerminals = node => node === classNode ? []
-        : node && node.kind === 'terminal' ? [node]
-        : (node && node.children || []).flatMap(qualifierTerminals);
+      const qualifierTerminals = (node) => {
+        if (node === classNode || !node) return [];
+        if (node.kind === 'terminal') return [node];
+        const out = [];
+        const children = node.children || [];
+        for (let ci = 0; ci < children.length; ci++) {
+          const sub = qualifierTerminals(children[ci]);
+          for (let si = 0; si < sub.length; si++) out.push(sub[si]);
+        }
+        return out;
+      };
       const specifierTerminals = qualifierTerminals(specifiers);
       const isStatic = specifierTerminals.some((terminal) => terminal.token === 'TOKEN_static');
       const isConst = specifierTerminals.some((terminal) => terminal.value === 'const');
@@ -4348,15 +4480,21 @@ class CppToCTranspiler {
       const initializers = [];
       for (const item of (list && list.children || []).filter((child) => child && child.name === 'initDeclarator')) {
         const declarator = directChild(item, 'declarator');
-        const name = collectTerminals(declarator).find((terminal) => terminal.token === 'Identifier')?.value;
+        const name = ((function(__v){return __v ? __v.value : undefined;})(collectTerminals(declarator).find((terminal) => terminal.token === 'Identifier')));
         if (!name) return null;
         const pointerDepth = collectTerminals(declarator).filter((terminal) => terminal.token === 'TOKEN__2A_').length;
         const pointeeQualifier = pointerDepth && specifierTerminals.some((terminal) => terminal.value === 'const')
           ? 'const ' : '';
         const type = this.sanitizeTypeForC(`${pointeeQualifier}${typeName}${pointerDepth ? ` ${'*'.repeat(pointerDepth)}` : ''}`);
         this.localValueNames.add(name);
-        const suffixes = (declarator.children || []).filter((child) => child && child.name === 'directDeclarator')
-          .flatMap((direct) => (direct.children || []).filter((child) => child && child.name === 'directDeclaratorSuffix'));
+        const suffixes = [];
+        const directChildren = (declarator.children || []).filter((child) => child && child.name === 'directDeclarator');
+        for (let di = 0; di < directChildren.length; di++) {
+          const dc = directChildren[di].children || [];
+          for (let si = 0; si < dc.length; si++) {
+            if (dc[si] && dc[si].name === 'directDeclaratorSuffix') suffixes.push(dc[si]);
+          }
+        }
         let arraySuffix = '';
         for (const suffix of suffixes) {
           if (!(suffix.children || []).some((child) => child && child.kind === 'terminal' && child.value === '[')) continue;
@@ -4417,7 +4555,9 @@ class CppToCTranspiler {
           if (!aggregate || arraySuffix || aggregate.bases.length
               || (aggregate.constructors || []).length || aggregate.methods.length
               || values.length > aggregate.members.length) return null;
-          for (const [index, member] of aggregate.members.entries()) {
+          for (const _entry_5 of aggregate.members.entries()) {
+            const index = _entry_5[0];
+            const member = _entry_5[1];
             if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(member.name)) return null;
             const value = values[index] ? directChild(values[index], 'assignmentExpression') : null;
             if (values[index] && !value) return null;
@@ -4430,13 +4570,14 @@ class CppToCTranspiler {
       return { declarations, initializers };
     };
 
+    const compoundHelper = { lowerCompound: null };
     const lowerStatement = (node, depth = 0, scopeDeclarations = []) => {
       if (!node) return null;
       if (node.name === 'statement' || node.name === 'blockItem') {
         const child = (node.children || []).find((item) => item && item.kind === 'nonterminal');
         return lowerStatement(child, depth, scopeDeclarations);
       }
-      if (node.name === 'compoundStatement') return lowerCompound(node, depth, false);
+      if (node.name === 'compoundStatement') return compoundHelper.lowerCompound(node, depth, false);
       if (node.name === 'expressionStatement') {
         const expression = directChild(node, 'expression');
         if (!expression) return [`${indent(depth)};`];
@@ -4451,14 +4592,14 @@ class CppToCTranspiler {
         const rhs = directChild(assignment, 'assignmentExpression');
         if (collectTerminals(operator).map((part) => part.value).join('') === '='
             && target.length >= 3 && target[0].token === 'Identifier'
-            && target.slice(1, -1).every((part) => part.value === '*') && target.at(-1).token === 'Identifier'
+            && target.slice(1, -1).every((part) => part.value === '*') && target[target.length - 1].token === 'Identifier'
             && (this.knownTypeNames.has(target[0].value) || this.localTypeBindings.has(target[0].value))
             && !this.findLocalDeclaratorNames(fn.bodyAst).has(target[0].value)
             && !(fn.params || []).some((param) => param.name === target[0].value)) {
           const initializer = this.renderAstCExpression(rhs, fn);
           if (initializer === null) return null;
-          scopeDeclarations.push(`${this.sanitizeTypeForC(`${target[0].value}${'*'.repeat(target.length - 2)}`)} ${target.at(-1).value};`);
-          return [`${indent(depth)}${target.at(-1).value} = ${initializer};`];
+          scopeDeclarations.push(`${this.sanitizeTypeForC(`${target[0].value}${'*'.repeat(target.length - 2)}`)} ${target[target.length - 1].value};`);
+          return [`${indent(depth)}${target[target.length - 1].value} = ${initializer};`];
         }
         const rendered = this.renderAstCExpression(expression, fn);
         return rendered === null ? null : [`${indent(depth)}${rendered};`];
@@ -4567,7 +4708,7 @@ class CppToCTranspiler {
       return null;
     };
 
-    const lowerCompound = (node, depth = 0, root = false) => {
+    compoundHelper.lowerCompound = (node, depth = 0, root = false) => {
       const previousTypes = this.localTypeBindings, previousValues = this.localValueNames;
       this.localTypeBindings = new Map(previousTypes || []);
       this.localValueNames = new Set(previousValues || (fn.params || []).map(param => param.name));
@@ -4600,7 +4741,7 @@ class CppToCTranspiler {
       } finally { this.localTypeBindings = previousTypes; this.localValueNames = previousValues; }
     };
 
-    const lines = lowerCompound(compound, 0, true);
+    const lines = compoundHelper.lowerCompound(compound, 0, true);
     if (lines === null && findClassNode(compound)) {
       throw new Error('Unsupported local struct operation in AST C89 lowering');
     }
@@ -4623,7 +4764,7 @@ class CppToCTranspiler {
     });
     if (fns.length === 0) return;
     const structuredMain = this.extractMainStructuredPlan(this.options.source || '');
-    const filePathNorm = String(this.options?.filePath || '').replace(/\\/g, '/');
+    const filePathNorm = String((this.options ? this.options.filePath : undefined) || '').replace(/\\/g, '/');
 
     this.em.line('/* Global functions */');
     const emittedDecls = new Set();
@@ -4632,12 +4773,13 @@ class CppToCTranspiler {
       const sigTypes = (fn.params || []).map((p) => ({ kind: this.typeKindFromText(p.type), name: p.type }));
       const paramsText = this.formatGlobalFunctionParams(fn);
       const mangled = mangle(fn.name, sigTypes, null, fn.namespacePath || []);
-      const emittedName = fn.cLinkage || (fn.name === 'main' && !fn.namespacePath?.length) ? fn.name : mangled;
+      const emittedName = fn.cLinkage || (fn.name === 'main' && !(fn.namespacePath ? fn.namespacePath.length : undefined)) ? fn.name : mangled;
       const returnType = this.sanitizeTypeForC(fn.returnType);
-      const declKey = `${returnType} ${emittedName}(${paramsText || 'void'})`;
+      const safeParams = (paramsText && paramsText.length > 0) ? paramsText : 'void';
+      const declKey = `${returnType} ${emittedName}(${safeParams})`;
       if (emittedDecls.has(declKey)) continue;
       emittedDecls.add(declKey);
-      this.em.line(`${returnType} ${emittedName}(${paramsText || 'void'});`);
+      this.em.line(`${returnType} ${emittedName}(${safeParams});`);
     }
     this.em.line();
 
@@ -4647,14 +4789,15 @@ class CppToCTranspiler {
       const sigTypes = (fn.params || []).map((p) => ({ kind: this.typeKindFromText(p.type), name: p.type }));
       const paramsText = this.formatGlobalFunctionParams(fn);
       const mangled = mangle(fn.name, sigTypes, null, fn.namespacePath || []);
-      const emittedName = fn.cLinkage || (fn.name === 'main' && !fn.namespacePath?.length) ? fn.name : mangled;
+      const emittedName = fn.cLinkage || (fn.name === 'main' && !(fn.namespacePath ? fn.namespacePath.length : undefined)) ? fn.name : mangled;
       const returnType = this.sanitizeTypeForC(fn.returnType);
-      const defKey = `${returnType} ${emittedName}(${paramsText || 'void'})`;
+      const safeParams = (paramsText && paramsText.length > 0) ? paramsText : 'void';
+      const defKey = `${returnType} ${emittedName}(${safeParams})`;
       if (emittedDefs.has(defKey)) continue;
       emittedDefs.add(defKey);
-      const rawBodyText = String(fn?.bodyText || '');
+      const rawBodyText = String((fn ? fn.bodyText : undefined) || '');
       const skipStructuredMain = fn.name === 'main'
-        && !fn.namespacePath?.length
+        && !(fn.namespacePath ? fn.namespacePath.length : undefined)
         && !/::/.test(rawBodyText)
         && (Boolean(fn.resourceDeterministicHint) || this.mainReferencesTopLevelAliasesOrGlobals(rawBodyText));
       const sourceLooksMaiaGenerated = looksLikeMaiaGeneratedSourceText(this.options.source || '');
@@ -4667,12 +4810,12 @@ class CppToCTranspiler {
         || fn.simpleReturnExpr
         || fn.simpleReturnCall
       );
-      const unsupportedArgvMain = fn.name === 'main' && !fn.namespacePath?.length && Array.isArray(fn.params) && fn.params.length >= 2;
+      const unsupportedArgvMain = fn.name === 'main' && !(fn.namespacePath ? fn.namespacePath.length : undefined) && Array.isArray(fn.params) && fn.params.length >= 2;
       const loweredTryCatch = unsupportedArgvMain ? null : this.lowerSimpleTryCatchFunction(fn);
       const loweredAstC89 = this.astStrict ? this.lowerAstC89FunctionBody(fn) : null;
       const loweredAstBody = this.astStrict ? this.lowerSimpleAstReturnBody(fn) : null;
-      this.em.line(`${returnType} ${emittedName}(${paramsText || 'void'}) {`);
-      this.em.level += 1;
+      this.em.line(`${returnType} ${emittedName}(${safeParams}) {`);
+      this.em.indent();
       if (unsupportedArgvMain) {
         this.em.line('printf("command_line_args: unsupported in MaiaCpp runtime.\\n");');
         if (fn.returnType !== 'void') this.em.line('return 0;');
@@ -4697,7 +4840,7 @@ class CppToCTranspiler {
           kind: 'ast-c89-body',
           detail: loweredAstBody.detail
         });
-      } else if (fn.name === 'main' && !fn.namespacePath?.length && structuredMain && !preferCStyleMain && !skipStructuredMain) {
+      } else if (fn.name === 'main' && !(fn.namespacePath ? fn.namespacePath.length : undefined) && structuredMain && !preferCStyleMain && !skipStructuredMain) {
         this.emitStructuredMain(structuredMain);
       } else if (Number.isInteger(fn.deterministicNoParamI32Return)
         && fn.returnType !== 'void'
@@ -4952,7 +5095,7 @@ class CppToCTranspiler {
           }
         }
       }
-      this.em.level -= 1;
+      this.em.dedent();
       this.em.line('}');
       this.em.line();
     }
@@ -4968,7 +5111,7 @@ class CppToCTranspiler {
   }
 
   resolveGlobalMangled(name, arity, namespacePath = []) {
-    const allFns = Array.isArray(this.analysis?.functions) ? this.analysis.functions : [];
+    const allFns = Array.isArray((this.analysis ? this.analysis.functions : undefined)) ? this.analysis.functions : [];
     const found = this.resolveGlobalFunction(name, arity, namespacePath, allFns);
     if (!found) return name;
     const sigTypes = this.normalizeCallableParams(found.params).map((p) => ({ kind: this.typeKindFromText(p.type), name: p.type }));
@@ -4976,7 +5119,7 @@ class CppToCTranspiler {
   }
 
   resolveClassMangled(className, memberName, paramTypeNames = []) {
-    const classes = this.analysis?.classes;
+    const classes = (this.analysis ? this.analysis.classes : undefined);
     if (!(classes instanceof Map) || !classes.has(className)) return null;
     const cls = classes.get(className);
     const argTypes = (paramTypeNames || []).map((t) => normalizeTypeText(t || ''));
@@ -4995,8 +5138,8 @@ class CppToCTranspiler {
         if (!currentName || seen.has(currentName) || !classes.has(currentName)) return false;
         seen.add(currentName);
         const current = classes.get(currentName);
-        for (const parent of current?.bases || []) {
-          const parentName = String(parent?.name || '').trim();
+        for (const parent of (current ? current.bases : undefined) || []) {
+          const parentName = String((parent ? parent.name : undefined) || '').trim();
           if (!parentName) continue;
           if (parentName === base || visit(parentName)) return true;
         }
@@ -5050,7 +5193,7 @@ class CppToCTranspiler {
     const info = fn.simpleIfReturn;
     if (!info || info.kind !== 'var_cmp') return null;
     const left = info.leftName;
-    const right = info.right?.kind === 'const' ? String(info.right.value | 0) : info.right?.name;
+    const right = (info.right ? info.right.kind : undefined) === 'const' ? String(info.right.value | 0) : (info.right ? info.right.name : undefined);
     if (!left || !right) return null;
     return `(${left} ${info.op} ${right}) ? ${info.thenValue | 0} : ${info.elseValue | 0}`;
   }
@@ -5121,7 +5264,7 @@ class CppToCTranspiler {
       if (candidates.length === 0) return id;
       let selected = candidates[0];
       if (candidates.length > 1) {
-        const currentNs = Array.isArray(currentFn?.namespacePath) ? currentFn.namespacePath : [];
+        const currentNs = Array.isArray((currentFn ? currentFn.namespacePath : undefined)) ? currentFn.namespacePath : [];
         const sameNs = candidates.filter((f) => this.sameNs(f.namespacePath || [], currentNs));
         if (sameNs.length === 1) selected = sameNs[0];
       }
@@ -5142,7 +5285,7 @@ class CppToCTranspiler {
       const resolution = this.resolveGlobalFunctionDetailed(
         baseName,
         rewrittenArgs.length,
-        currentFn?.namespacePath || [],
+        (currentFn ? currentFn.namespacePath : undefined) || [],
         allFns,
         qualifiedNs,
         rawCallee.includes('::'),
@@ -5228,7 +5371,7 @@ class CppToCTranspiler {
   }
 
   lowerSimpleTryCatchFunction(fn) {
-    const body = this.stripComments(fn?.bodyText || '').trim();
+    const body = this.stripComments((fn ? fn.bodyText : undefined) || '').trim();
     if (!body || !/\btry\s*\{/.test(body) || !/\bcatch\s*\(/.test(body)) return null;
 
     const throwString = body.match(/\bthrow\s+string\s*\(\s*"((?:\\.|[^"\\])*)"\s*\)\s*;/);
@@ -5271,7 +5414,7 @@ class CppToCTranspiler {
       lines.push(`printf("%d", ${thrown.value | 0});`);
       lines.push(`printf("${suffix}");`);
     }
-    if (normalizeTypeText(fn?.returnType || 'int') !== 'void') {
+    if (normalizeTypeText((fn ? fn.returnType : undefined) || 'int') !== 'void') {
       lines.push('return 0;');
     }
     return {
@@ -5281,7 +5424,7 @@ class CppToCTranspiler {
   }
 
   lowerResourceDeterministicFunction(fn, allFns) {
-    const clean = cleanFunctionBodyText(fn?.bodyText || '');
+    const clean = cleanFunctionBodyText((fn ? fn.bodyText : undefined) || '');
     if (!clean) return null;
 
     const structuredIo = this.lowerStructuredIoDeterministicFunction(fn);
@@ -5306,7 +5449,7 @@ class CppToCTranspiler {
     const castStaticPattern = this.lowerResourceCastStaticPattern(clean);
     if (castStaticPattern) return castStaticPattern;
 
-    const newDeletePattern = this.lowerResourceNewDeletePattern(clean, fn?.bodyText || '');
+    const newDeletePattern = this.lowerResourceNewDeletePattern(clean, (fn ? fn.bodyText : undefined) || '');
     if (newDeletePattern) return newDeletePattern;
 
     // Resource stubs are legacy placeholders and can corrupt semantics.
@@ -5388,7 +5531,7 @@ class CppToCTranspiler {
       ...extractNamespaceAliasNames(sourceOriginal)
     ]);
     let body = stripNamespaceQualifiers(
-      stripUsingNamespaceDirectives(this.stripComments(fn?.bodyText || '')),
+      stripUsingNamespaceDirectives(this.stripComments((fn ? fn.bodyText : undefined) || '')),
       namespaceNames
     ).trim();
     if (body.startsWith('{')) {
@@ -5456,8 +5599,11 @@ class CppToCTranspiler {
       return 'int';
     };
 
+    const functionPointerTypedefNames = new Set();
+    const functionPointerTypedefArity = new Map();
     const resolveFunctionPointerArrayTarget = (local, fnName) => {
-      const targetArity = functionPointerTypedefArity.get(local && local.elemType) ?? 0;
+      const _fpArity = functionPointerTypedefArity.get(local && local.elemType);
+      const targetArity = (_fpArity !== undefined && _fpArity !== null) ? _fpArity : 0;
       return this.resolveCMainCallee(fnName, targetArity);
     };
 
@@ -5645,7 +5791,7 @@ class CppToCTranspiler {
         const args = rawArgs.map((arg) => parseArg(arg));
         if (args.some((arg) => !arg)) return null;
         const findMethodHere = (className) => {
-          const classes = this.analysis?.classes;
+          const classes = (this.analysis ? this.analysis.classes : undefined);
           if (!(classes instanceof Map)) return null;
           const c = classes.get(className);
           if (!c) return null;
@@ -5855,6 +6001,7 @@ class CppToCTranspiler {
       return null;
     };
 
+    const ioBlockHelper = { parseBlockOps: null };
     const parseIfElseRaw = (text) => {
       const source = String(text || '');
       if (!/^if\b/.test(source)) return null;
@@ -5902,7 +6049,7 @@ class CppToCTranspiler {
       const thenOpen = index;
       const thenClose = findMatchingBrace(source, thenOpen);
       if (thenClose < 0) return null;
-      const thenOps = parseBlockOps(source.slice(thenOpen + 1, thenClose).trim());
+      const thenOps = ioBlockHelper.parseBlockOps(source.slice(thenOpen + 1, thenClose).trim());
       if (!thenOps) return null;
 
       index = thenClose + 1;
@@ -5921,7 +6068,7 @@ class CppToCTranspiler {
           const elseOpen = index;
           const elseClose = findMatchingBrace(source, elseOpen);
           if (elseClose < 0) return null;
-          elseOps = parseBlockOps(source.slice(elseOpen + 1, elseClose).trim());
+          elseOps = ioBlockHelper.parseBlockOps(source.slice(elseOpen + 1, elseClose).trim());
           if (!elseOps) return null;
           index = elseClose + 1;
         } else {
@@ -5965,7 +6112,7 @@ class CppToCTranspiler {
           const init = Number.parseInt(forM[2], 10) | 0;
           const limit = parseArg(forM[3]);
           if (!limit || (limit.type !== 'int' && limit.type !== 'var')) return null;
-          const openBrace = forM[0].lastIndexOf('{');
+          const openBrace = lastIndexOfChar(forM[0], '{');
           const closeBrace = findMatchingBrace(t, openBrace);
           if (closeBrace < 0) return null;
           const bodyOps = parseBlockOps(t.slice(openBrace + 1, closeBrace).trim());
@@ -5981,6 +6128,7 @@ class CppToCTranspiler {
       }
       return out;
     };
+    ioBlockHelper.parseBlockOps = parseBlockOps;
 
     while (rest.length > 0) {
       // Multi-variable no-init: int a, b; or float x, y;
@@ -6038,7 +6186,7 @@ class CppToCTranspiler {
         const init = Number.parseInt(forM[2], 10) | 0;
         const limit = parseArg(forM[3]);
         if (!limit || (limit.type !== 'int' && limit.type !== 'var')) return null;
-        const openBrace = forM[0].lastIndexOf('{');
+        const openBrace = lastIndexOfChar(forM[0], '{');
         const closeBrace = findMatchingBrace(rest, openBrace);
         if (closeBrace < 0) return null;
         const bodyOps = parseBlockOps(rest.slice(openBrace + 1, closeBrace).trim());
@@ -6241,7 +6389,7 @@ class CppToCTranspiler {
       // C89 requires a fresh declaration region after constructor statements.
       // Nest the remaining locals and operations without moving initializers.
       if (afterStatement) {
-        this.em.line('{'); this.em.level += 1; scopes += 1;
+        this.em.line('{'); this.em.indent(); scopes += 1;
         afterStatement = false;
       }
       if (local.type === 'int_ptr' || local.type === 'char_ptr' || local.type === 'double_ptr' || local.type === 'float_ptr' || /_ptr(?:_ptr)*$/.test(String(local.type || ''))) {
@@ -6357,14 +6505,14 @@ class CppToCTranspiler {
 
   closeStructuredLocalScopes(scopes) {
     for (let i = 0; i < scopes; i += 1) {
-      this.em.level -= 1; this.em.line('}');
+      this.em.dedent(); this.em.line('}');
     }
   }
 
   rewriteRawExprWithBareFunctionRefs(expr, localNames = new Set()) {
     const src = String(expr || '');
     if (!src) return src;
-    const functions = Array.isArray(this.analysis?.functions) ? this.analysis.functions : [];
+    const functions = Array.isArray((this.analysis ? this.analysis.functions : undefined)) ? this.analysis.functions : [];
     let out = '';
     let i = 0;
     let inString = false;
@@ -6466,9 +6614,10 @@ class CppToCTranspiler {
       const eqM = s.match(/^\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*==\s*\(\s*([-+]?\d+)\s*\)$/)
         || s.match(/^\(\s*([-+]?\d+)\s*\)\s*==\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)$/);
       if (eqM) {
-        const [, a, b] = eqM;
-        const aNum = /^[-+]?\d+$/.test(a) ? (Number.parseInt(a, 10) | 0) : (known.has(a) ? known.get(a) : null);
-        const bNum = /^[-+]?\d+$/.test(b) ? (Number.parseInt(b, 10) | 0) : (known.has(b) ? known.get(b) : null);
+        const lhsToken = eqM[1];
+        const rhsToken = eqM[2];
+        const aNum = /^[-+]?\d+$/.test(lhsToken) ? (Number.parseInt(lhsToken, 10) | 0) : (known.has(lhsToken) ? known.get(lhsToken) : null);
+        const bNum = /^[-+]?\d+$/.test(rhsToken) ? (Number.parseInt(rhsToken, 10) | 0) : (known.has(rhsToken) ? known.get(rhsToken) : null);
         if (aNum !== null && bNum !== null) return aNum === bNum;
       }
       // (N) == (M) — both integer literals
@@ -6593,8 +6742,8 @@ class CppToCTranspiler {
           } else if (item.kind === 'template_method_call') {
             // For template methods like eat<Dinosaur>(other)
             // Emit the body inline with proper type casts
-            const objClass = this.analysis?.classes instanceof Map ? this.analysis.classes.get(item.objectClass) : null;
-            const templateClass = this.analysis?.classes instanceof Map ? this.analysis.classes.get(item.templateType) : null;
+            const objClass = (this.analysis ? this.analysis.classes : undefined) instanceof Map ? this.analysis.classes.get(item.objectClass) : null;
+            const templateClass = (this.analysis ? this.analysis.classes : undefined) instanceof Map ? this.analysis.classes.get(item.templateType) : null;
             if (!objClass || !templateClass) return;
             // Template methods typically have pattern: cout << self->field << " verb " << arg.method()
             // For dinosaurs.eat: emit name (self->name), " ate ", other.getName(), ".\n"
@@ -6701,7 +6850,7 @@ class CppToCTranspiler {
         this.em.line(`${op.target} = ${lhsText} ${op.operator} ${rhsText};`);
       } else if (op.kind === 'assign_class_binary') {
         const methodName = op.operator === '+' ? 'operator_add' : (op.operator === '-' ? 'operator_sub' : '');
-        const classes = this.analysis?.classes instanceof Map ? this.analysis.classes : null;
+        const classes = (this.analysis ? this.analysis.classes : undefined) instanceof Map ? this.analysis.classes : null;
         const cls = classes && op.className ? classes.get(op.className) : null;
         const operatorMethod = cls && methodName
           ? (Array.isArray(cls.methods) ? cls.methods.find((method) => method && method.name === methodName) : null)
@@ -6711,13 +6860,15 @@ class CppToCTranspiler {
           for (const assignment of operatorMethod.lowering.assignments || []) {
             let expr = String(assignment.expr || '').trim();
             expr = expr.replace(new RegExp(`\\b${paramName}\\.([A-Za-z_][A-Za-z0-9_]*)\\b`, 'g'), `${op.rightName}.$1`);
-            expr = expr.replace(/(?<![.>])\b([A-Za-z_][A-Za-z0-9_]*)\b/g, (match, ident) => {
+            expr = maiaReplaceCb(expr, /\b([A-Za-z_][A-Za-z0-9_]*)\b/g, (m, s) => {
+              if (m.index > 0 && (s[m.index - 1] === '.' || s[m.index - 1] === '>')) return m[0];
+              const ident = m[1];
               if (ident === paramName) return ident;
               const memberName = String(ident || '').trim();
-              if (Array.isArray(cls?.members) && cls.members.some((member) => member && member.name === memberName)) {
+              if (Array.isArray((cls ? cls.members : undefined)) && cls.members.some((member) => member && member.name === memberName)) {
                 return `${op.leftName}.${memberName}`;
               }
-              return match;
+              return m[0];
             });
             this.em.line(`${op.target}.${assignment.field} = ${expr};`);
           }
@@ -6758,9 +6909,9 @@ class CppToCTranspiler {
         this.em.line(`__free(${op.varName});`);
       } else if (op.kind === 'if_eq_const_continue') {
         this.em.line(`if (${op.varName} == ${op.value | 0}) {`);
-        this.em.level += 1;
+        this.em.indent();
         this.em.line('continue;');
-        this.em.level -= 1;
+        this.em.dedent();
         this.em.line('}');
       } else if (op.kind === 'if_raw') {
         const foldedCond = foldCondition(op.condition);
@@ -6772,14 +6923,14 @@ class CppToCTranspiler {
           }
         } else {
           this.em.line(`if (${op.condition}) {`);
-          this.em.level += 1;
+          this.em.indent();
           this.emitStructuredMainOps(op.thenOps || [], known);
-          this.em.level -= 1;
+          this.em.dedent();
           if (Array.isArray(op.elseOps)) {
             this.em.line('} else {');
-            this.em.level += 1;
+            this.em.indent();
             this.emitStructuredMainOps(op.elseOps || [], known);
-            this.em.level -= 1;
+            this.em.dedent();
           }
           this.em.line('}');
         }
@@ -6788,61 +6939,61 @@ class CppToCTranspiler {
           ? op.limit.name
           : String((op.limit && op.limit.type === 'int' ? op.limit.value : 0) | 0);
         this.em.line(`for (${op.indexName} = ${op.init | 0}; ${op.indexName} < ${limitText}; ++${op.indexName}) {`);
-        this.em.level += 1;
+        this.em.indent();
         this.emitStructuredMainOps(op.bodyOps || [], known);
-        this.em.level -= 1;
+        this.em.dedent();
         this.em.line('}');
       } else if (op.kind === 'switch_case_break_default_return') {
         this.em.line(`switch (${op.varName}) {`);
-        this.em.level += 1;
+        this.em.indent();
         this.em.line(`case ${op.caseValue | 0}:`);
-        this.em.level += 1;
+        this.em.indent();
         this.em.line('break;');
-        this.em.level -= 1;
+        this.em.dedent();
         this.em.line('default:');
-        this.em.level += 1;
+        this.em.indent();
         this.em.line(`return ${op.defaultReturn | 0};`);
-        this.em.level -= 1;
-        this.em.level -= 1;
+        this.em.dedent();
+        this.em.dedent();
         this.em.line('}');
       } else if (op.kind === 'while_gt_dec') {
         this.em.line(`while (${op.varName} > ${op.value | 0}) {`);
-        this.em.level += 1;
+        this.em.indent();
         this.em.line(`${op.varName}--;`);
-        this.em.level -= 1;
+        this.em.dedent();
         this.em.line('}');
       } else if (op.kind === 'while_raw') {
         this.em.line(`while (${op.condition}) {`);
-        this.em.level += 1;
+        this.em.indent();
         this.emitStructuredMainOps(op.bodyOps || [], known);
-        this.em.level -= 1;
+        this.em.dedent();
         this.em.line('}');
       } else if (op.kind === 'switch_raw') {
         this.em.line(`switch (${op.expr}) {`);
-        this.em.level += 1;
+        this.em.indent();
         for (const c of op.cases || []) {
           for (const label of c.labels || []) {
             if (label === 'default') this.em.line('default:');
             else this.em.line(`case ${label}:`);
           }
-          this.em.level += 1;
+          this.em.indent();
           this.emitStructuredMainOps(c.ops || [], known);
           if (c.hasBreak) this.em.line('break;');
-          this.em.level -= 1;
+          this.em.dedent();
         }
-        this.em.level -= 1;
+        this.em.dedent();
         this.em.line('}');
       } else if (op.kind === 'do_inc_while_lt') {
         this.em.line('do {');
-        this.em.level += 1;
+        this.em.indent();
         this.em.line(`${op.varName}++;`);
-        this.em.level -= 1;
+        this.em.dedent();
         this.em.line(`} while (${op.varName} < ${op.value | 0});`);
       } else if (op.kind === 'for_raw') {
         this.em.line(`for (${op.header}) {`);
-        this.em.level += 1;
+        this.em.indent();
         this.emitStructuredMainOps(op.bodyOps || [], known);
-        this.em.level -= 1;
+        this.em.dedent();
         this.em.line('}');
       } else if (op.kind === 'do_while_raw') {
         if (op.condition === '0') {
@@ -6850,9 +7001,9 @@ class CppToCTranspiler {
           this.emitStructuredMainOps(op.bodyOps || [], known);
         } else {
           this.em.line('do {');
-          this.em.level += 1;
+          this.em.indent();
           this.emitStructuredMainOps(op.bodyOps || [], known);
-          this.em.level -= 1;
+          this.em.dedent();
           this.em.line(`} while (${op.condition});`);
         }
       } else if (op.kind === 'return_ternary_cmp') {
@@ -6886,27 +7037,27 @@ class CppToCTranspiler {
         this.em.line(`return (*${op.ptrA} ${op.cmp} *${op.ptrB}) ? ${op.thenValue | 0} : ${op.elseValue | 0};`);
       } else if (op.kind === 'if_call') {
         this.em.line(`if (${op.callee}()) {`);
-        this.em.level += 1;
+        this.em.indent();
         this.emitStructuredMainOps(op.thenOps || [], known);
-        this.em.level -= 1;
+        this.em.dedent();
         this.em.line('} else {');
-        this.em.level += 1;
+        this.em.indent();
         this.emitStructuredMainOps(op.elseOps || [], known);
-        this.em.level -= 1;
+        this.em.dedent();
         this.em.line('}');
       } else if (op.kind === 'if_eq_zero') {
         this.em.line(`if (${op.varName} == 0) {`);
-        this.em.level += 1;
+        this.em.indent();
         this.emitStructuredMainOps(op.thenOps || [], known);
-        this.em.level -= 1;
+        this.em.dedent();
         this.em.line('}');
       } else if (op.kind === 'swap_locals') {
         const tempType = op.valueType === 'float' ? 'double' : op.valueType;
         this.em.line(`{ ${tempType} __tmp = ${op.leftName}; ${op.leftName} = ${op.rightName}; ${op.rightName} = __tmp; }`);
       } else if (op.kind === 'void_template_method_call') {
         // For template methods like eat<Dinosaur>(other)
-        const objClass = this.analysis?.classes instanceof Map ? this.analysis.classes.get(op.objectClass) : null;
-        const templateClass = this.analysis?.classes instanceof Map ? this.analysis.classes.get(op.templateType) : null;
+        const objClass = (this.analysis ? this.analysis.classes : undefined) instanceof Map ? this.analysis.classes.get(op.objectClass) : null;
+        const templateClass = (this.analysis ? this.analysis.classes : undefined) instanceof Map ? this.analysis.classes.get(op.templateType) : null;
         if (!objClass || !templateClass) {
           this.em.line(`/* void_template_method_call ${op.methodName}<${op.templateType}> not resolved */`);
           return;
@@ -6920,9 +7071,9 @@ class CppToCTranspiler {
             if (members.some((m) => m && m.name === 'name')) return true;
             // Check base classes
             for (const base of (Array.isArray(cls.bases) ? cls.bases : [])) {
-              const baseName = String(base?.name || '').trim();
+              const baseName = String((base ? base.name : undefined) || '').trim();
               if (!baseName) continue;
-              const baseCls = this.analysis?.classes instanceof Map ? this.analysis.classes.get(baseName) : null;
+              const baseCls = (this.analysis ? this.analysis.classes : undefined) instanceof Map ? this.analysis.classes.get(baseName) : null;
               if (hasNameField(baseCls)) return true;
             }
             return false;
@@ -7436,17 +7587,18 @@ class CppToCTranspiler {
     const hasFunctionNamed = (name) => {
       const n = String(name || '').trim();
       if (!n) return false;
-      const list = Array.isArray(this.analysis?.functions) ? this.analysis.functions : [];
+      const list = Array.isArray((this.analysis ? this.analysis.functions : undefined)) ? this.analysis.functions : [];
       return list.some((f) => f && f.name === n);
     };
     const resolveFunctionPointerArrayTarget = (local, fnName) => {
-      const targetArity = functionPointerTypedefArity.get(local && local.elemType) ?? 0;
+      const _fpArity = functionPointerTypedefArity.get(local && local.elemType);
+      const targetArity = (_fpArity !== undefined && _fpArity !== null) ? _fpArity : 0;
       return this.resolveCMainCallee(fnName, targetArity);
     };
     const isSimpleSwapHelper = (name) => {
       const n = String(name || '').trim();
       if (!n) return false;
-      const list = Array.isArray(this.analysis?.functions) ? this.analysis.functions : [];
+      const list = Array.isArray((this.analysis ? this.analysis.functions : undefined)) ? this.analysis.functions : [];
       return list.some((f) => f && f.name === n
         && Array.isArray(f.params) && f.params.length === 2
         && /temp\s*=\s*left\s*;\s*left\s*=\s*right\s*;\s*right\s*=\s*temp\s*;?/s.test(String(f.bodyText || '')));
@@ -7465,7 +7617,7 @@ class CppToCTranspiler {
 
       let access = objectName;
       let className = local.className;
-      const classes = this.analysis?.classes instanceof Map ? this.analysis.classes : null;
+      const classes = (this.analysis ? this.analysis.classes : undefined) instanceof Map ? this.analysis.classes : null;
       let guard = 0;
       while (classes && className && guard < 16) {
         guard += 1;
@@ -7492,7 +7644,7 @@ class CppToCTranspiler {
       const memberName = memberMatch[2];
       const local = getLocalNamed(objectName);
       if (!local || local.type !== 'object' || !local.className) return 'int';
-      const classes = this.analysis?.classes instanceof Map ? this.analysis.classes : null;
+      const classes = (this.analysis ? this.analysis.classes : undefined) instanceof Map ? this.analysis.classes : null;
       let className = local.className;
       let guard = 0;
       while (classes && className && guard < 16) {
@@ -7531,11 +7683,15 @@ class CppToCTranspiler {
 
     const normalizeKnownEnumConstants = (text) => {
       let normalized = String(text || '');
-      for (const [name, value] of this.enumValueMap.entries()) {
+      for (const _entry_6 of this.enumValueMap.entries()) {
+        const name = _entry_6[0];
+        const value = _entry_6[1];
         const safe = String(name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         normalized = normalized.replace(new RegExp(`\\b${safe}\\b`, 'g'), String(value | 0));
       }
-      for (const [name, value] of inferredConstMap.entries()) {
+      for (const _entry_7 of inferredConstMap.entries()) {
+        const name = _entry_7[0];
+        const value = _entry_7[1];
         const safe = String(name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         normalized = normalized.replace(new RegExp(`\\b${safe}\\b`, 'g'), String(value | 0));
       }
@@ -7607,7 +7763,7 @@ class CppToCTranspiler {
       if (!src.startsWith('try')) return null;
       const tryHead = src.match(/^try\s*\{/);
       if (!tryHead) return null;
-      const tryOpen = tryHead[0].lastIndexOf('{');
+      const tryOpen = lastIndexOfChar(tryHead[0], '{');
       const tryClose = findMatchingBrace(src, tryOpen);
       if (tryClose < 0) return null;
       const tryBody = src.slice(tryOpen + 1, tryClose).trim();
@@ -7814,7 +7970,7 @@ class CppToCTranspiler {
         const args = rawArgs.map((arg) => parseArg(arg));
         if (args.some((arg) => !arg)) return null;
         const findMethodHere = (className) => {
-          const classes = this.analysis?.classes;
+          const classes = (this.analysis ? this.analysis.classes : undefined);
           if (!(classes instanceof Map)) return null;
           const c = classes.get(className);
           if (!c) return null;
@@ -8017,11 +8173,11 @@ class CppToCTranspiler {
         return t;
       });
       // Add & for non-const ref params (int& a → int* a in C, call site needs &)
-      const resolvedFnForRef = (Array.isArray(this.analysis?.functions) ? this.analysis.functions : [])
+      const resolvedFnForRef = (Array.isArray((this.analysis ? this.analysis.functions : undefined)) ? this.analysis.functions : [])
         .find((f) => f && f.name === name && (f.params || []).length === normalizedTokens.length);
       const finalTokens = normalizedTokens.map((token, idx) => {
         const param = resolvedFnForRef && Array.isArray(resolvedFnForRef.params) ? resolvedFnForRef.params[idx] : null;
-        const rawPType = String(param?.rawType || '').trim();
+        const rawPType = String((param ? param.rawType : undefined) || '').trim();
         const isMutableRef = rawPType.endsWith('&') && !/\bconst\b/.test(rawPType);
         if (isMutableRef && /^[A-Za-z_][A-Za-z0-9_]*$/.test(token) && !token.startsWith('&')) {
           return `&${token}`;
@@ -8121,11 +8277,11 @@ class CppToCTranspiler {
           const findInHierarchy = (currentName) => {
             if (!currentName || !classes.has(currentName)) return null;
             const currentCls = classes.get(currentName);
-            const foundMethod = Array.isArray(currentCls?.methods)
+            const foundMethod = Array.isArray((currentCls ? currentCls.methods : undefined))
               ? currentCls.methods.find((mth) => mth && mth.name === methodName && this.normalizeCallableParams(mth.params).length === normalizedTokens.length)
               : null;
             if (foundMethod) return { baseName: currentName, baseCls: currentCls, baseMethod: foundMethod };
-            for (const base of (currentCls?.bases || [])) {
+            for (const base of ((currentCls ? currentCls.bases : undefined) || [])) {
               const baseName = String(base && base.name || '').trim();
               if (!baseName) continue;
               const r = findInHierarchy(baseName);
@@ -8340,7 +8496,7 @@ class CppToCTranspiler {
       if (left.type === 'var' && right.type === 'var' && (m[3] === '+' || m[3] === '-')) {
         const leftType = getKnownVarType(left.name);
         const rightType = getKnownVarType(right.name);
-        if (leftType && rightType && leftType === rightType && this.analysis?.classes instanceof Map && this.analysis.classes.has(leftType)) {
+        if (leftType && rightType && leftType === rightType && (this.analysis ? this.analysis.classes : undefined) instanceof Map && this.analysis.classes.has(leftType)) {
           return {
             consumed: m[0].length,
             op: {
@@ -8367,11 +8523,11 @@ class CppToCTranspiler {
     const parseAssignRaw = (text) => {
       const m = text.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;]+);\s*/);
       if (!m) return null;
-      const target = m[1];
+      const targetName = m[1];
       const expr = m[2].trim();
       // Avoid matching '==' (already handled by if conditions)
       if (expr.startsWith('=')) return null;
-      return { consumed: m[0].length, op: { kind: 'assign_raw', target, expr } };
+      return { consumed: m[0].length, op: { kind: 'assign_raw', target: targetName, expr } };
     };
 
     const parseNewScalarAssign = (text) => {
@@ -8608,7 +8764,8 @@ class CppToCTranspiler {
         const initRawItems = String(mInit[4] || '').trim();
         const initItems = initRawItems.length === 0 ? [] : initRawItems.split(',').map((s) => s.trim()).filter(Boolean);
         const size = mInit[3] ? (Number.parseInt(mInit[3], 10) | 0) : initItems.length;
-        const targetArity = functionPointerTypedefArity.get(elemType) ?? 0;
+        const _fpArity = functionPointerTypedefArity.get(elemType);
+        const targetArity = (_fpArity !== undefined && _fpArity !== null) ? _fpArity : 0;
         const initFunctions = initItems.map((fn) => this.resolveCMainCallee(fn, targetArity));
         return {
           consumed: mInit[0].length,
@@ -8726,14 +8883,14 @@ class CppToCTranspiler {
       const m = text.match(/^([A-Za-z_][A-Za-z0-9_:]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(((?:[^"\)]|"(?:\\.|[^"\\])*"|\([^)]*\))*)\)\s*;\s*/);
       if (!m) return null;
       const className = String(m[1] || '').trim();
-      if (!(this.analysis?.classes instanceof Map) || !this.analysis.classes.has(className)) return null;
+      if (!((this.analysis ? this.analysis.classes : undefined) instanceof Map) || !this.analysis.classes.has(className)) return null;
       const cls = this.analysis.classes.get(className);
       const rawArgs = String(m[3] || '').trim();
       const argTokens = rawArgs.length === 0 ? [] : splitTopLevelArgs(rawArgs);
       const argTypes = [];
       const rewrittenArgs = [];
       const classHasMemberInHierarchy = (rootClassName, memberName) => {
-        const classes = this.analysis?.classes instanceof Map ? this.analysis.classes : null;
+        const classes = (this.analysis ? this.analysis.classes : undefined) instanceof Map ? this.analysis.classes : null;
         if (!classes || !classes.has(rootClassName)) return false;
         let queue = [rootClassName];
         let guard = 0;
@@ -8745,7 +8902,7 @@ class CppToCTranspiler {
           const members = Array.isArray(c.members) ? c.members : [];
           if (members.some((m) => m && m.name === memberName)) return true;
           for (const base of (Array.isArray(c.bases) ? c.bases : [])) {
-            const baseName = String(base?.name || '').trim();
+            const baseName = String((base ? base.name : undefined) || '').trim();
             if (baseName && classes.has(baseName)) queue.push(baseName);
           }
         }
@@ -8830,14 +8987,14 @@ class CppToCTranspiler {
 
       let bestCtor = null;
       let bestScore = -1;
-      const ctors = Array.isArray(cls?.constructors) ? cls.constructors : [];
+      const ctors = Array.isArray((cls ? cls.constructors : undefined)) ? cls.constructors : [];
       for (const ctor of ctors) {
-        const params = Array.isArray(ctor?.params) ? ctor.params : [];
+        const params = Array.isArray((ctor ? ctor.params : undefined)) ? ctor.params : [];
         if (params.length !== argTypes.length) continue;
         let score = 0;
         let ok = true;
         for (let i = 0; i < params.length; i += 1) {
-          const s = compatibleScore(argTypes[i], params[i]?.type || '');
+          const s = compatibleScore(argTypes[i], (params[i] ? params[i].type : undefined) || '');
           if (s < 0) {
             ok = false;
             break;
@@ -8853,7 +9010,7 @@ class CppToCTranspiler {
       let initCallee = null;
       if (bestCtor) {
         const sigTypes = (bestCtor.params || []).map((p) => ({ kind: this.typeKindFromText(p.type), name: p.type }));
-        initCallee = mangle('init', sigTypes, className, cls?.namespacePath || []);
+        initCallee = mangle('init', sigTypes, className, (cls ? cls.namespacePath : undefined) || []);
       } else {
         initCallee = this.resolveClassMangled(className, 'init', argTypes);
       }
@@ -8863,7 +9020,7 @@ class CppToCTranspiler {
       if (bestCtor && Array.isArray(bestCtor.params) && bestCtor.params.length === finalArgs.length) {
         finalArgs = finalArgs.map((argText, index) => {
           const raw = String(argText || '').trim();
-          const paramType = normalizeTypeText(bestCtor.params[index]?.type || '');
+          const paramType = normalizeTypeText((bestCtor.params[index] ? bestCtor.params[index].type : undefined) || '');
           const localRef = /^[A-Za-z_][A-Za-z0-9_]*$/.test(raw) ? getLocalNamed(raw) : null;
           if (localRef && localRef.type === 'object' && paramType.endsWith('*')) {
             const pointee = paramType.slice(0, -1).trim();
@@ -8887,12 +9044,14 @@ class CppToCTranspiler {
       }
 
       const memberInitMap = {};
+      let hasMemberInit = false;
       if (bestCtor && Array.isArray(bestCtor.params) && bestCtor.params.length === finalArgs.length) {
         for (let i = 0; i < bestCtor.params.length; i += 1) {
-          const paramName = String(bestCtor.params[i]?.name || '').trim();
+          const paramName = String((bestCtor.params[i] ? bestCtor.params[i].name : undefined) || '').trim();
           if (!paramName) continue;
           if (!classHasMemberInHierarchy(className, paramName)) continue;
           memberInitMap[paramName] = finalArgs[i];
+          hasMemberInit = true;
         }
       }
 
@@ -8904,7 +9063,7 @@ class CppToCTranspiler {
           className,
           initCallee,
           initArgs: finalArgs.join(', '),
-          memberInitMap: Object.keys(memberInitMap).length > 0 ? memberInitMap : null,
+          memberInitMap: hasMemberInit ? memberInitMap : null,
           literalBox
         }
       };
@@ -8972,7 +9131,7 @@ class CppToCTranspiler {
       if (typeStr === 'float') return { consumed: m[0].length, local: { name: m[2], type: 'float', init: 0 } };
       if (typeStr === 'double') return { consumed: m[0].length, local: { name: m[2], type: 'double', init: 0 } };
       // If type is a known class, emit a proper object local
-      if (this.analysis?.classes instanceof Map && this.analysis.classes.has(typeStr)) {
+      if ((this.analysis ? this.analysis.classes : undefined) instanceof Map && this.analysis.classes.has(typeStr)) {
         return { consumed: m[0].length, local: { name: m[2], type: 'object', className: typeStr, initCallee: null, initArgs: '' } };
       }
       return { consumed: m[0].length, local: { name: m[2], type: 'int', init: 0 } };
@@ -9201,11 +9360,20 @@ class CppToCTranspiler {
       return { consumed: m[0].length, local: { name: m[1], type: 'int_ptr', cType: 'int*', initRaw: m[2] } };
     };
 
+    const parseFirstMatch = (text, parsers) => {
+      for (const parse of parsers || []) {
+        const result = parse(text);
+        if (result) return result;
+      }
+      return null;
+    };
+
+    const mainIfElseHelper = { parseIfElseRaw: null };
     const parseBlockOps = (blockText) => {
       const out = [];
       let t = String(blockText || '').trim();
       while (t.length > 0) {
-        const p = parseFirstMatch(t, [
+        const matchedOp = parseFirstMatch(t, [
           parseAsmNoop,
           parseCinChain,
           parseCoutGetNameLine,
@@ -9241,10 +9409,10 @@ class CppToCTranspiler {
           parseVoidMethodCall,
           parseVoidCall
         ]);
-        if (p) { out.push(p.op); t = t.slice(p.consumed).trim(); continue; }
+        if (matchedOp) { out.push(matchedOp.op); t = t.slice(matchedOp.consumed).trim(); continue; }
 
         // Handle if/else-if/else chains
-        const ifResult = parseIfElseRaw(t);
+        const ifResult = mainIfElseHelper.parseIfElseRaw(t);
         if (ifResult) { out.push(ifResult.op); t = t.slice(ifResult.consumed).trim(); continue; }
 
         // Handle while (cond) { body } recursively
@@ -9561,7 +9729,11 @@ class CppToCTranspiler {
       }
 
       // Mangle condition: first pass for obj.method(args), then for fname(args)
-      let mangledCondition = condition.replace(/\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)/g, (full, objName, methodName, argsText) => {
+      let mangledCondition = maiaReplaceCb(condition, /\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)/g, (m) => {
+        const full = m[0];
+        const objName = m[1];
+        const methodName = m[2];
+        const argsText = m[3];
         const objLocal = locals.find((l) => l && l.name === objName) || null;
         const className = objLocal ? (objLocal.className || objLocal.type) : null;
         const cls = (className && this.analysis && this.analysis.classes instanceof Map)
@@ -9582,7 +9754,10 @@ class CppToCTranspiler {
         }
         return `${callee}(&${objName}${argsText.trim() ? `, ${argsText}` : ''})`;
       });
-      mangledCondition = mangledCondition.replace(/\b([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)/g, (full, fname, argsText) => {
+      mangledCondition = maiaReplaceCb(mangledCondition, /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)/g, (m) => {
+        const full = m[0];
+        const fname = m[1];
+        const argsText = m[2];
         // Skip if it looks like ClassName_method already (after obj.method pass above)
         const argTokens = argsText.trim() === '' ? [] : argsText.split(',');
         const argCount = argTokens.length;
@@ -9590,8 +9765,9 @@ class CppToCTranspiler {
         const argTypeHints = argTokens.map((a) => /^\s*[-+]?\d+\.\d*([eE][-+]?\d+)?[fFlL]?\s*$/.test(a.trim()) ? 'double' : 'int');
         const resolved = this.resolveCMainCallInfo(fname, argCount, argTypeHints).callee;
         // Also resolve function-name tokens in the args list (e.g. fn pointer args to higher-order fns)
-        const fnList = Array.isArray(this.analysis?.functions) ? this.analysis.functions : [];
-        const resolvedArgsText = argsText.replace(/\b([A-Za-z_][A-Za-z0-9_]*)\b/g, (tok) => {
+        const fnList = Array.isArray((this.analysis ? this.analysis.functions : undefined)) ? this.analysis.functions : [];
+        const resolvedArgsText = maiaReplaceCb(argsText, /\b([A-Za-z_][A-Za-z0-9_]*)\b/g, (tm) => {
+          const tok = tm[0];
           if (hasLocalNamed(tok) || this.enumValueMap.has(tok) || inferredConstMap.has(tok)) return tok;
           const isKnownFn = fnList.some((f) => f && f.name === tok);
           if (!isKnownFn) return tok;
@@ -9611,14 +9787,7 @@ class CppToCTranspiler {
         }
       };
     };
-
-    const parseFirstMatch = (text, parsers) => {
-      for (const parse of parsers || []) {
-        const result = parse(text);
-        if (result) return result;
-      }
-      return null;
-    };
+    mainIfElseHelper.parseIfElseRaw = parseIfElseRaw;
 
     const shouldPreserveInitOrderForLocal = (local) => {
       if (!sourceLooksMaiaGenerated || !local || typeof local !== 'object') return false;
@@ -9817,7 +9986,7 @@ class CppToCTranspiler {
         const init = Number.parseInt(forLtInc[2], 10) | 0;
         const limit = parseArg(forLtInc[3]);
         if (!limit || (limit.type !== 'int' && limit.type !== 'var')) return null;
-        const openBrace = forLtInc[0].lastIndexOf('{');
+        const openBrace = lastIndexOfChar(forLtInc[0], '{');
         const closeBrace = findMatchingBrace(rest, openBrace);
         if (closeBrace < 0) return null;
         const bodyText = String(rest.slice(openBrace + 1, closeBrace) || '').trim();
@@ -10039,7 +10208,7 @@ class CppToCTranspiler {
 
   // Mangle all function calls in a raw expression string, adding (float) casts where needed.
   mangleRawCallExpr(expr) {
-    const list = Array.isArray(this.analysis?.functions) ? this.analysis.functions : [];
+    const list = Array.isArray((this.analysis ? this.analysis.functions : undefined)) ? this.analysis.functions : [];
     const splitTopLevelArgs = (raw) => {
       const source = String(raw || '');
       if (!source.trim()) return [];
@@ -10069,7 +10238,10 @@ class CppToCTranspiler {
       return out;
     };
 
-    return String(expr || '').replace(/\b([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)/g, (full, fname, argsText) => {
+    return maiaReplaceCb(String(expr || ''), /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)/g, (m) => {
+      const full = m[0];
+      const fname = m[1];
+      const argsText = m[2];
       const rawArgs = splitTopLevelArgs(argsText);
       const resolved = this.resolveCMainCallee(fname, rawArgs.length);
       if (resolved === fname) return full;
@@ -10089,25 +10261,25 @@ class CppToCTranspiler {
   }
 
   resolveCMainCallee(name, arityOrArgs) {
-    const list = Array.isArray(this.analysis?.functions) ? this.analysis.functions : [];
+    const list = Array.isArray((this.analysis ? this.analysis.functions : undefined)) ? this.analysis.functions : [];
     const callArgs = Array.isArray(arityOrArgs) ? arityOrArgs : null;
     const arity = Array.isArray(arityOrArgs) ? arityOrArgs.length : (arityOrArgs | 0);
     const isAllIntArgs = Array.isArray(callArgs) && callArgs.length === arity && callArgs.every((a) => a && a.type === 'int');
 
     const matchesArity = (f) => {
-      const fixed = Array.isArray(f?.params) ? f.params.length : 0;
-      if (f?.isVariadic) return arity >= fixed;
+      const fixed = Array.isArray((f ? f.params : undefined)) ? f.params.length : 0;
+      if ((f ? f.isVariadic : undefined)) return arity >= fixed;
       return fixed === arity;
     };
 
     const isExactIntSig = (f) => {
-      const params = Array.isArray(f?.params) ? f.params : [];
-      if (f?.isVariadic) {
+      const params = Array.isArray((f ? f.params : undefined)) ? f.params : [];
+      if ((f ? f.isVariadic : undefined)) {
         if (arity < params.length) return false;
       } else if (params.length !== arity) {
         return false;
       }
-      return params.every((p) => normalizeTypeText(p?.type || '') === 'int');
+      return params.every((p) => normalizeTypeText((p ? p.type : undefined) || '') === 'int');
     };
 
     // Handle qualified names like NS::func or A::B::func
@@ -10154,7 +10326,7 @@ class CppToCTranspiler {
     }
 
     if (!fn) {
-      const source = String(this.options?.source || '');
+      const source = String((this.options ? this.options.source : undefined) || '');
       const escapedName = String(baseName || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const definitionPattern = new RegExp(
         `(?:^|\\n)\\s*(?:static\\s+)?[A-Za-z_][A-Za-z0-9_:\\s\\*]*\\b${escapedName}\\s*\\(([^)]*)\\)\\s*\\{`,
@@ -10222,7 +10394,7 @@ class CppToCTranspiler {
   }
 
   resolveCMainCallInfo(name, arityOrArgs, argTypes) {
-    const list = Array.isArray(this.analysis?.functions) ? this.analysis.functions : [];
+    const list = Array.isArray((this.analysis ? this.analysis.functions : undefined)) ? this.analysis.functions : [];
     const callArgs = Array.isArray(arityOrArgs) ? arityOrArgs : null;
     const arity = Array.isArray(arityOrArgs) ? arityOrArgs.length : (arityOrArgs | 0);
     const isAllIntArgs = Array.isArray(callArgs) && callArgs.length === arity && callArgs.every((a) => a && a.type === 'int');
@@ -10230,26 +10402,26 @@ class CppToCTranspiler {
     const hasFloatArg = resolvedArgTypes.some((t) => t === 'double' || t === 'float');
 
     const matchesArity = (f) => {
-      const fixed = Array.isArray(f?.params) ? f.params.length : 0;
-      if (f?.isVariadic) return arity >= fixed;
+      const fixed = Array.isArray((f ? f.params : undefined)) ? f.params.length : 0;
+      if ((f ? f.isVariadic : undefined)) return arity >= fixed;
       return fixed === arity;
     };
 
     const isExactIntSig = (f) => {
-      const params = Array.isArray(f?.params) ? f.params : [];
-      if (f?.isVariadic) {
+      const params = Array.isArray((f ? f.params : undefined)) ? f.params : [];
+      if ((f ? f.isVariadic : undefined)) {
         if (arity < params.length) return false;
       } else if (params.length !== arity) {
         return false;
       }
-      return params.every((p) => normalizeTypeText(p?.type || '') === 'int');
+      return params.every((p) => normalizeTypeText((p ? p.type : undefined) || '') === 'int');
     };
 
     const isFloatSig = (f) => {
-      const params = Array.isArray(f?.params) ? f.params : [];
+      const params = Array.isArray((f ? f.params : undefined)) ? f.params : [];
       if (params.length !== arity) return false;
       return params.every((p) => {
-        const t = normalizeTypeText(p?.type || '');
+        const t = normalizeTypeText((p ? p.type : undefined) || '');
         return t === 'float' || t === 'double';
       });
     };
@@ -10305,7 +10477,7 @@ class CppToCTranspiler {
     const text = String(source || '');
     const m = text.match(/\b(?:int|void)\s+main\s*\([^)]*\)\s*\{/);
     if (!m) return null;
-    const open = (m.index || 0) + m[0].lastIndexOf('{');
+    const open = (m.index || 0) + lastIndexOfChar(m[0], '{');
     const close = findMatchingBrace(text, open);
     if (close < 0) return null;
     return text.slice(open + 1, close);
@@ -10326,15 +10498,15 @@ class CppToCTranspiler {
     // 1. ScopeClass::member → 0 (scoped enum constants are not valid C)
     // 2. (UnknownType)expr → strip cast to unknown type
     const sanitizeArgForC = (arg) => {
-      const a = String(arg || '').trim();
-      if (/[A-Za-z_][A-Za-z0-9_]*\s*::\s*[A-Za-z_][A-Za-z0-9_]*/.test(a)) return '0';
-      const castM = a.match(/^\(\s*([A-Za-z_][A-Za-z0-9_]*(?:\s*\*)*)\s*\)\s*(.+)$/);
+      const argText = String(arg || '').trim();
+      if (/[A-Za-z_][A-Za-z0-9_]*\s*::\s*[A-Za-z_][A-Za-z0-9_]*/.test(argText)) return '0';
+      const castM = argText.match(/^\(\s*([A-Za-z_][A-Za-z0-9_]*(?:\s*\*)*)\s*\)\s*(.+)$/);
       if (castM) {
         const castBase = castM[1].replace(/\s*\*+$/, '').trim();
         const C89_BUILTIN = new Set(['char','short','int','long','float','double','void','signed','unsigned','size_t','ptrdiff_t']);
         if (!C89_BUILTIN.has(castBase)) return castM[2].trim();
       }
-      return a;
+      return argText;
     };
     const safeArgs = (call.args || []).map(sanitizeArgForC);
 
@@ -10372,7 +10544,7 @@ class CppToCTranspiler {
   }
 
   lowerCStyleFunctionBody(fn, allFns) {
-    let rawBody = String(fn?.bodyText || '');
+    let rawBody = String((fn ? fn.bodyText : undefined) || '');
 
     if (!rawBody.trim()) return null;
 
@@ -10380,19 +10552,21 @@ class CppToCTranspiler {
       let source = String(text || '');
       let searchFrom = 0;
       while (searchFrom < source.length) {
-        const tryMatch = /\btry\s*\{/.exec(source.slice(searchFrom));
+        const tryMatch = source.slice(searchFrom).match(/\btry\s*\{/);
         if (!tryMatch) break;
 
-        const tryStart = searchFrom + tryMatch.index;
-        const tryOpen = tryStart + tryMatch[0].lastIndexOf('{');
+        const tryIndex = tryMatch.index | 0;
+        const tryStart = searchFrom + tryIndex;
+        const tryFull = String(tryMatch[0] || '');
+        const tryOpen = tryStart + lastIndexOfChar(tryFull, '{');
         const tryClose = findMatchingBrace(source, tryOpen);
         if (tryClose < 0) return null;
 
         const afterTry = source.slice(tryClose + 1);
-        const catchMatch = /^\s*catch\s*\(\s*const\s+char\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*\{/.exec(afterTry);
+        const catchMatch = afterTry.match(/^\s*catch\s*\(\s*const\s+char\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*\{/);
         if (!catchMatch) return null;
 
-        const catchOpen = tryClose + 1 + catchMatch[0].lastIndexOf('{');
+        const catchOpen = tryClose + 1 + lastIndexOfChar(catchMatch[0], '{');
         const catchClose = findMatchingBrace(source, catchOpen);
         if (catchClose < 0) return null;
 
@@ -10413,18 +10587,18 @@ class CppToCTranspiler {
     if (rawBody === null) return null;
 
     const protectedThrowLiterals = [];
-    rawBody = String(rawBody || '').replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, (lit) => {
+    rawBody = maiaReplaceCb(rawBody, /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, (m) => {
       const ph = `__MAIA_THROW_LIT_${protectedThrowLiterals.length}__`;
-      protectedThrowLiterals.push(lit);
+      protectedThrowLiterals.push(m[0]);
       return ph;
     });
     rawBody = rawBody
       .replace(/\bthrow\s+([^;]+);/g, '__exc_throw(1, (void*)($1));')
       .replace(/\bthrow\s*;/g, '__exc_throw(1, (void*)0);');
-    rawBody = rawBody.replace(/__MAIA_THROW_LIT_(\d+)__/g, (_m, idx) => protectedThrowLiterals[Number(idx)] || _m);
+    rawBody = maiaReplaceCb(rawBody, /__MAIA_THROW_LIT_(\d+)__/g, (m) => protectedThrowLiterals[Number(m[1])] || m[0]);
     const compactBody = cleanFunctionBodyText(rawBody);
     // Generic template bodies that still reference symbolic T should not be emitted as C text.
-    if (/\bT\b/.test(rawBody) && String(fn?.name || '').toLowerCase().includes('swap')) {
+    if (/\bT\b/.test(rawBody) && String((fn ? fn.name : undefined) || '').toLowerCase().includes('swap')) {
       return null;
     }
 
@@ -10444,16 +10618,16 @@ class CppToCTranspiler {
     }
     
     const refParams = (fn.params || []).filter((p) => {
-      const rawType = String(p?.rawType || '').trim();
-      const loweredType = normalizeTypeText(p?.type || '');
+      const rawType = String((p ? p.rawType : undefined) || '').trim();
+      const loweredType = normalizeTypeText((p ? p.type : undefined) || '');
       return /&\s*$/.test(rawType) && loweredType.endsWith('*');
     });
     const rewriteRefParamUses = (text) => {
       let out = String(text || '');
       for (const param of refParams) {
-        const pname = String(param?.name || '').trim();
+        const pname = String((param ? param.name : undefined) || '').trim();
         if (!pname) continue;
-        const pointeeType = normalizeTypeText(param?.type || '').replace(/\*+$/, '').trim();
+        const pointeeType = normalizeTypeText((param ? param.type : undefined) || '').replace(/\*+$/, '').trim();
         if (pointeeType && this.knownTypeNames.has(pointeeType)) {
           const memberRx = new RegExp(`\\b${pname}\\s*\\.\\s*([A-Za-z_][A-Za-z0-9_]*)`, 'g');
           out = out.replace(memberRx, `${pname}->$1`);
@@ -10465,7 +10639,7 @@ class CppToCTranspiler {
     };
 
     const rewriteClassAwareBody = (text) => {
-      const classMap = this.analysis?.classes;
+      const classMap = (this.analysis ? this.analysis.classes : undefined);
       if (!(classMap instanceof Map) || classMap.size === 0) return String(text || '');
 
       const classNames = new Set(Array.from(classMap.keys()));
@@ -10483,9 +10657,16 @@ class CppToCTranspiler {
         return 'int';
       };
 
-      const rewriteClassBinaryOperators = (line) => String(line || '').replace(
+      const rewriteClassBinaryOperators = (line) => maiaReplaceCb(
+        String(line || ''),
         /\b([A-Za-z_][A-Za-z0-9_]*)\b(\s*=\s*|\s+)([A-Za-z_][A-Za-z0-9_]*)\s*([+\-])\s*([A-Za-z_][A-Za-z0-9_]*)\s*;/g,
-        (full, lhs, assignSep, left, op, right) => {
+        (m) => {
+          const full = m[0];
+          const lhs = m[1];
+          const assignSep = m[2];
+          const left = m[3];
+          const op = m[4];
+          const right = m[5];
           if (!knownTypes.has(left) || !knownTypes.has(right)) return full;
           const leftType = knownTypes.get(left);
           const rightType = knownTypes.get(right);
@@ -10527,7 +10708,7 @@ class CppToCTranspiler {
         let guard = 0;
         while (guard < 8 && castRx.test(out)) {
           castRx.lastIndex = 0;
-          out = out.replace(castRx, (m, castType, castArg) => `(${String(castType || '').trim()})(${String(castArg || '').trim()})`);
+          out = maiaReplaceCb(out, castRx, (m) => `(${String(m[1] || '').trim()})(${String(m[2] || '').trim()})`);
           guard += 1;
         }
         return out;
@@ -10613,8 +10794,12 @@ class CppToCTranspiler {
           }
         }
 
-        const methodCallInExpr = line.replace(/\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)/g, (m, obj, method, argsRaw) => {
-          if (!knownTypes.has(obj)) return m;
+        const methodCallInExpr = maiaReplaceCb(line, /\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)/g, (m) => {
+          const full = m[0];
+          const obj = m[1];
+          const method = m[2];
+          const argsRaw = m[3];
+          if (!knownTypes.has(obj)) return full;
           const cls = knownTypes.get(obj);
           const argList = String(argsRaw || '').trim()
             ? String(argsRaw).split(',').map((a) => a.trim()).filter(Boolean)
@@ -10625,7 +10810,7 @@ class CppToCTranspiler {
           const methodMangled = this.resolveClassMangled(cls, method, argTypesAsPtr)
             || this.resolveClassMangled(cls, method, argTypes)
             || this.resolveClassMangled(cls, method, []);
-          if (!methodMangled) return m;
+          if (!methodMangled) return full;
           // For class-value args passed to pointer params, prefix with &
           const rewrittenArgs = argList.map((arg, i) => {
             const at = argTypes[i];
@@ -10736,7 +10921,8 @@ class CppToCTranspiler {
           const indent = fnPtrDeclInit[1];
           const typedefName = fnPtrDeclInit[2];
           const varName = fnPtrDeclInit[3];
-          const arity = functionPointerTypedefArity.get(typedefName) ?? 0;
+          const _fpArity = functionPointerTypedefArity.get(typedefName);
+          const arity = (_fpArity !== undefined && _fpArity !== null) ? _fpArity : 0;
           const callee = this.resolveCMainCallee(fnPtrDeclInit[4], arity);
           fnPtrLocals.set(varName, arity);
           linesOut.push(`${indent}${typedefName} ${varName} = ${callee};`);
@@ -10745,14 +10931,16 @@ class CppToCTranspiler {
 
         const fnPtrDecl = line.match(/^(\s*)([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*;\s*$/);
         if (fnPtrDecl && functionPointerTypedefNames.has(fnPtrDecl[2])) {
-          fnPtrLocals.set(fnPtrDecl[3], functionPointerTypedefArity.get(fnPtrDecl[2]) ?? 0);
+          const _fpDeclArity = functionPointerTypedefArity.get(fnPtrDecl[2]);
+          fnPtrLocals.set(fnPtrDecl[3], (_fpDeclArity !== undefined && _fpDeclArity !== null) ? _fpDeclArity : 0);
           linesOut.push(line);
           continue;
         }
 
         const fnPtrAssign = line.match(/^(\s*)([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([A-Za-z_][A-Za-z0-9_:]*)\s*;\s*$/);
         if (fnPtrAssign && fnPtrLocals.has(fnPtrAssign[2])) {
-          const arity = fnPtrLocals.get(fnPtrAssign[2]) ?? 0;
+          const _fpAssignArity = fnPtrLocals.get(fnPtrAssign[2]);
+          const arity = (_fpAssignArity !== undefined && _fpAssignArity !== null) ? _fpAssignArity : 0;
           const callee = this.resolveCMainCallee(fnPtrAssign[3], arity);
           linesOut.push(`${fnPtrAssign[1]}${fnPtrAssign[2]} = ${callee};`);
           continue;
@@ -10771,19 +10959,28 @@ class CppToCTranspiler {
     // Reuse declaration identities from the generated C++ AST. Opening a
     // block for a later declaration preserves bindings and initializer order;
     // unlike hoisting, it cannot shadow an earlier use of a global name.
-    const astChild = (node, name) => (node?.children || []).find(child => child?.name === name);
-    const astTokens = node => node?.kind === 'terminal' ? [node]
-      : (node?.children || []).flatMap(astTokens);
+    const astChild = (node, name) => (node && node.children ? node.children : []).find(child => child && child.name === name);
+    const astTokens = (node) => {
+      if (!node) return [];
+      if (node.kind === 'terminal') return [node];
+      const out = [];
+      const children = node.children || [];
+      for (let ci = 0; ci < children.length; ci++) {
+        const sub = astTokens(children[ci]);
+        for (let si = 0; si < sub.length; si++) out.push(sub[si]);
+      }
+      return out;
+    };
     const declarationPrefixes = new Set();
     const compound = astChild(fn.bodyAst, 'compoundStatement');
-    for (const item of (compound?.children || []).filter(child => child?.name === 'blockItem')) {
+    for (const item of ((compound ? compound.children : undefined) || []).filter(child => (child ? child.name : undefined) === 'blockItem')) {
       const statement = astChild(item, 'statement');
       const declaration = astChild(item, 'declaration')
         || astChild(astChild(statement, 'declarationStatement'), 'blockDeclaration');
       const simple = astChild(declaration, 'simpleDeclaration') || astChild(astChild(declaration, 'blockDeclaration'), 'simpleDeclaration');
       const specs = astChild(simple, 'declarationSpecifiers');
       const list = astChild(simple, 'initDeclaratorList');
-      const init = (list?.children || []).filter(child => child?.name === 'initDeclarator');
+      const init = ((list ? list.children : undefined) || []).filter(child => (child ? child.name : undefined) === 'initDeclarator');
       if (specs && init.length === 1) {
         declarationPrefixes.add([...astTokens(specs), ...astTokens(astChild(init[0], 'declarator'))].map(t => t.value).join(''));
       }
@@ -10793,7 +10990,7 @@ class CppToCTranspiler {
       const assignment = astChild(expression, 'assignmentExpression');
       const target = astTokens(astChild(assignment, 'conditionalExpression'));
       if (target.length >= 3 && this.knownTypeNames.has(target[0].value)
-          && target.slice(1, -1).every(t => t.value === '*') && target.at(-1).token === 'Identifier'
+          && target.slice(1, -1).every(t => t.value === '*') && target[target.length - 1].token === 'Identifier'
           && !this.findLocalDeclaratorNames(fn.bodyAst).has(target[0].value)) {
         declarationPrefixes.add(target.map(t => t.value).join(''));
       }
@@ -10826,35 +11023,35 @@ class CppToCTranspiler {
         return op === '==' ? `(${cmp} == 0)` : `((${cmp} == 0) ? 0 : 1)`;
       };
 
-      const leftRewritten = src.replace(literalLeft, (match, literalText, op, id) => {
-        const lowered = rewrite(id, op, literalText);
-        return lowered || match;
+      const leftRewritten = maiaReplaceCb(src, literalLeft, (m) => {
+        const lowered = rewrite(m[3], m[2], m[1]);
+        return lowered || m[0];
       });
-      return leftRewritten.replace(literalRight, (match, id, op, literalText) => {
-        const lowered = rewrite(id, op, literalText);
-        return lowered || match;
+      return maiaReplaceCb(leftRewritten, literalRight, (m) => {
+        const lowered = rewrite(m[1], m[2], m[3]);
+        return lowered || m[0];
       });
     };
 
     const rewriteCalls = (text) => {
       const src = String(text || '');
       const protectedLiterals = [];
-      const protectedSource = src.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, (literal) => {
+      const protectedSource = maiaReplaceCb(src, /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, (m) => {
         const placeholder = `__maia_literal_placeholder_${protectedLiterals.length}__`;
-        protectedLiterals.push(literal);
+        protectedLiterals.push(m[0]);
         return placeholder;
       });
-      const restoreLiterals = (value) => String(value || '').replace(
+      const restoreLiterals = (value) => maiaReplaceCb(
+        String(value || ''),
         /__maia_literal_placeholder_(\d+)__/g,
-        (_match, index) => protectedLiterals[Number(index)] || _match
+        (m) => protectedLiterals[Number(m[1])] || m[0]
       );
       const localClassTypes = new Map();
-      protectedSource.replace(/(?:^|[;\n])\s*([A-Za-z_][A-Za-z0-9_:]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\([^;]*\))?\s*;/g, (match, typeName, localName) => {
-        const normalizedType = normalizeTypeText(typeName || '');
-        if (this.analysis?.classes instanceof Map && this.analysis.classes.has(normalizedType)) {
-          localClassTypes.set(String(localName || '').trim(), normalizedType);
+      maiaScanRx(protectedSource, /(?:^|[;\n])\s*([A-Za-z_][A-Za-z0-9_:]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\([^;]*\))?\s*;/g, (m) => {
+        const normalizedType = normalizeTypeText(m[1] || '');
+        if ((this.analysis ? this.analysis.classes : undefined) instanceof Map && this.analysis.classes.has(normalizedType)) {
+          localClassTypes.set(String(m[2] || '').trim(), normalizedType);
         }
-        return match;
       });
       const rewriteCallMatch = (match, name, argsRaw) => {
         const callee = String(name || '').trim();
@@ -10915,12 +11112,12 @@ class CppToCTranspiler {
         const rewrittenArgs = argsList.map((arg, idx) => {
           const rawArg = String(arg || '').trim();
           const param = targetFn && Array.isArray(targetFn.params) ? targetFn.params[idx] : null;
-          const rawParamType = String(param?.rawType || '').trim();
-          const isRefParam = /&\s*$/.test(rawParamType) && normalizeTypeText(param?.type || '').endsWith('*');
+          const rawParamType = String((param ? param.rawType : undefined) || '').trim();
+          const isRefParam = /&\s*$/.test(rawParamType) && normalizeTypeText((param ? param.type : undefined) || '').endsWith('*');
           if (isRefParam && /^[A-Za-z_][A-Za-z0-9_]*$/.test(rawArg) && !rawArg.startsWith('&')) {
             return `&${rawArg}`;
           }
-          const paramType = normalizeTypeText(param?.type || '');
+          const paramType = normalizeTypeText((param ? param.type : undefined) || '');
           if (paramType.endsWith('*') && /^[A-Za-z_][A-Za-z0-9_]*$/.test(rawArg) && !rawArg.startsWith('&')) {
             const pointee = paramType.slice(0, -1).trim();
             if (pointee && localClassTypes.get(rawArg) === pointee) {
@@ -10955,14 +11152,14 @@ class CppToCTranspiler {
           const ch = src[i];
           if (ch === '"' || ch === '\'') {
             const q = ch;
-            let p = i + 1;
-            while (p < n) {
-              if (src[p] === '\\') { p += 2; continue; }
-              if (src[p] === q) { p += 1; break; }
-              p += 1;
+            let scanPos = i + 1;
+            while (scanPos < n) {
+              if (src[scanPos] === '\\') { scanPos += 2; continue; }
+              if (src[scanPos] === q) { scanPos += 1; break; }
+              scanPos += 1;
             }
-            out += src.slice(i, p);
-            i = p;
+            out += src.slice(i, scanPos);
+            i = scanPos;
             continue;
           }
           if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch === '_') {
@@ -10979,28 +11176,28 @@ class CppToCTranspiler {
             }
             if (k < n && src[k] === '(' && prevCh !== '.' && prevTwo !== '->') {
               let depth = 1;
-              let p = k + 1;
-              while (p < n && depth > 0) {
-                if (src[p] === '"' || src[p] === '\'') {
-                  const q = src[p];
-                  p += 1;
-                  while (p < n) {
-                    if (src[p] === '\\') { p += 2; continue; }
-                    if (src[p] === q) { p += 1; break; }
-                    p += 1;
+              let parenPos = k + 1;
+              while (parenPos < n && depth > 0) {
+                if (src[parenPos] === '"' || src[parenPos] === '\'') {
+                  const q = src[parenPos];
+                  parenPos += 1;
+                  while (parenPos < n) {
+                    if (src[parenPos] === '\\') { parenPos += 2; continue; }
+                    if (src[parenPos] === q) { parenPos += 1; break; }
+                    parenPos += 1;
                   }
                   continue;
                 }
-                if (src[p] === '(') depth += 1;
-                else if (src[p] === ')') depth -= 1;
-                p += 1;
+                if (src[parenPos] === '(') depth += 1;
+                else if (src[parenPos] === ')') depth -= 1;
+                parenPos += 1;
               }
               if (depth === 0) {
-                const rawInner = src.slice(k + 1, p - 1);
+                const rawInner = src.slice(k + 1, parenPos - 1);
                 const rewrittenInner = rewriteBalancedCalls(rawInner);
                 const fullMatch = `${name}${src.slice(j, k)}(${rewrittenInner})`;
                 out += rewriteCallMatch(fullMatch, name, rewrittenInner);
-                i = p;
+                i = parenPos;
                 continue;
               }
             }
@@ -11094,7 +11291,7 @@ class CppToCTranspiler {
 
     const lowerRawBody = () => {
       const rewritten = rewriteCalls(normalizedBodyText);
-      const analysisClassNames = this.analysis?.classes instanceof Map
+      const analysisClassNames = (this.analysis ? this.analysis.classes : undefined) instanceof Map
         ? Array.from(this.analysis.classes.keys()).sort((a, b) => String(b).length - String(a).length)
         : [];
 
@@ -11127,7 +11324,11 @@ class CppToCTranspiler {
         out = out.replace(/\bnew(?=(?:int|char|double|float)\b)/g, 'new ');
         out = out.replace(/\bdelete(?=(?:\[\s*\]|[A-Za-z_]))/g, 'delete ');
 
-        for (const [typeText, collapsedPrefix] of collapsedDeclarationPrefixes) {
+        for (const _entry_8 of collapsedDeclarationPrefixes) {
+
+          const typeText = _entry_8[0];
+
+          const collapsedPrefix = _entry_8[1];
           const declRx = new RegExp(`^${collapsedPrefix}([A-Za-z_][A-Za-z0-9_]*)(\\s*(?:=|;|\\[))`);
           if (declRx.test(out)) {
             out = out.replace(declRx, `${typeText} $1$2`);
@@ -11254,7 +11455,7 @@ class CppToCTranspiler {
 
       const doWhileWithBlock = rest.match(/^do\s*\{/);
       if (doWhileWithBlock) {
-        const open = doWhileWithBlock[0].lastIndexOf('{');
+        const open = lastIndexOfChar(doWhileWithBlock[0], '{');
         const close = findMatchingBrace(rest, open);
         if (close < 0) return lowerRawBody();
         const afterDo = rest.slice(close + 1).trimStart();
@@ -11334,7 +11535,7 @@ class CppToCTranspiler {
     }
 
     if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(text)) {
-      const params = Array.isArray(currentFn?.params) ? currentFn.params : [];
+      const params = Array.isArray((currentFn ? currentFn.params : undefined)) ? currentFn.params : [];
       const found = params.find((p) => p && p.name === text);
       if (found) return normalizeTypeText(found.type || '');
     }
@@ -11360,7 +11561,7 @@ class CppToCTranspiler {
       const params = Array.isArray(fn.params) ? fn.params : [];
       if (params.length !== types.length) return false;
       for (let i = 0; i < params.length; i += 1) {
-        const expected = normalizeTypeText(params[i]?.type || '');
+        const expected = normalizeTypeText((params[i] ? params[i].type : undefined) || '');
         const actual = normalizeTypeText(types[i] || '');
         if (!actual) continue;
         if (expected !== actual) return false;
@@ -11382,7 +11583,7 @@ class CppToCTranspiler {
       let valid = true;
       const costsByParam = [];
       for (let i = 0; i < params.length; i += 1) {
-        const expected = normalizeTypeText(params[i]?.type || '');
+        const expected = normalizeTypeText((params[i] ? params[i].type : undefined) || '');
         const actual = normalizeTypeText(types[i] || '');
         const cost = this.conversionCost(actual, expected);
         if (!Number.isFinite(cost)) {
@@ -11459,8 +11660,8 @@ class CppToCTranspiler {
   compareNamespaceRank(candidate, currentBest, currentNamespacePath) {
     if (!currentBest) return 1;
 
-    const candNs = Array.isArray(candidate?.namespacePath) ? candidate.namespacePath : [];
-    const bestNs = Array.isArray(currentBest?.namespacePath) ? currentBest.namespacePath : [];
+    const candNs = Array.isArray((candidate ? candidate.namespacePath : undefined)) ? candidate.namespacePath : [];
+    const bestNs = Array.isArray((currentBest ? currentBest.namespacePath : undefined)) ? currentBest.namespacePath : [];
     const currentNs = Array.isArray(currentNamespacePath) ? currentNamespacePath : [];
 
     const candPrefix = this.commonNamespacePrefixLen(candNs, currentNs);
@@ -11481,9 +11682,9 @@ class CppToCTranspiler {
   }
 
   functionStableKey(fn) {
-    const ns = Array.isArray(fn?.namespacePath) ? fn.namespacePath.join('::') : '';
-    const name = String(fn?.name || '');
-    const params = (fn?.params || []).map((p) => normalizeTypeText(p?.type || '')).join(',');
+    const ns = Array.isArray((fn ? fn.namespacePath : undefined)) ? fn.namespacePath.join('::') : '';
+    const name = String((fn ? fn.name : undefined) || '');
+    const params = ((fn ? fn.params : undefined) || []).map((p) => normalizeTypeText((p ? p.type : undefined) || '')).join(',');
     return `${ns}::${name}(${params})`;
   }
 
@@ -11906,9 +12107,14 @@ class Cpp98Compiler {
     // Translate runtime allocations only in code. String assets may themselves
     // contain source code (for example the MaiaCC JavaScript lexer template).
     // Consume literals/comments first so their contents remain byte-identical.
-    out = out.replace(
+    out = maiaReplaceCb(
+      out,
       /"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|\/\/[^\n]*|\/\*[\s\S]*?\*\/|=\s*new\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)\s*;|=\s*new\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*([^\]]+)\s*\]\s*;/g,
-      (match, scalarType, arrayType, arraySize) => {
+      (m) => {
+        const match = m[0];
+        const scalarType = m[1];
+        const arrayType = m[2];
+        const arraySize = m[3];
         if (scalarType) return `= (${scalarType}*)__malloc((unsigned long)sizeof(${scalarType}));`;
         if (arrayType) return `= (${arrayType}*)__malloc((unsigned long)(sizeof(${arrayType}) * (${arraySize})));`;
         return match;
@@ -11920,9 +12126,10 @@ class Cpp98Compiler {
     // carry no receiver parameter.
     // Keep this scoped to generated `maia_fn_*_prototype_*` helpers so regular
     // C++ class code used by MaiaCpp suites is unaffected.
-    out = out.replace(
+    out = maiaReplaceCb(
+      out,
       /\b(?:int|char\*|float|double|long|short|unsigned\s+int|unsigned\s+long|void)\s+maia_fn_[A-Za-z0-9_]+_prototype_[A-Za-z0-9_]+\s*\([^)]*\)\s*\{[\s\S]*?\}/g,
-      (fnBlock) => fnBlock
+      (m) => m[0]
         .replace(/\bthis->([A-Za-z_][A-Za-z0-9_]*)\b/g, '0')
         .replace(/\bthis\b/g, '0')
     );
@@ -11933,13 +12140,14 @@ class Cpp98Compiler {
     // value. Patch those late using the emitted C signatures and local struct
     // declarations so MaiaC receives consistent pointer arguments.
     const knownStructTypes = new Set();
-    out.replace(/typedef\s+struct\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\{|\1\s*;)/g, (_match, structName) => {
-      knownStructTypes.add(String(structName || '').trim());
-      return _match;
+    maiaScanRx(out, /typedef\s+struct\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\{|\1\s*;)/g, (m) => {
+      knownStructTypes.add(String(m[1] || '').trim());
     });
 
     const callableParamTypes = new Map();
-    out.replace(/^[A-Za-z_][A-Za-z0-9_\s\*]*\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*(?:;|\{)/gm, (match, fnName, paramsText) => {
+    maiaScanRx(out, /^[A-Za-z_][A-Za-z0-9_\s\*]*\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*(?:;|\{)/gm, (m) => {
+      const fnName = m[1];
+      const paramsText = m[2];
       const params = splitTopLevelArgs(paramsText || '');
       const normalizedParams = params
         .map((paramText) => String(paramText || '').trim())
@@ -11947,22 +12155,21 @@ class Cpp98Compiler {
         .filter((paramText) => paramText !== 'void')
         .map((paramText) => {
           const cleaned = paramText.replace(/\s+/g, ' ').trim();
-          const m = cleaned.match(/^(.*?)([A-Za-z_][A-Za-z0-9_]*)$/);
-          return normalizeTypeText(m ? m[1] : cleaned);
+          const pm = cleaned.match(/^(.*?)([A-Za-z_][A-Za-z0-9_]*)$/);
+          return normalizeTypeText(pm ? pm[1] : cleaned);
         });
       callableParamTypes.set(String(fnName || '').trim(), normalizedParams);
-      return match;
     });
 
     const lines = out.split('\n');
     let braceDepth = 0;
-    let localStructTypes = new Map();
+    const localStructTypes = new Map();
     for (let i = 0; i < lines.length; i += 1) {
       const line = lines[i];
       const trimmed = String(line || '').trim();
       const isSignatureLine = /^[A-Za-z_][A-Za-z0-9_\s\*]*\s+[A-Za-z_][A-Za-z0-9_]*\s*\([^;]*\)\s*(?:;|\{)\s*$/.test(trimmed);
       if (braceDepth === 0 && /\{\s*$/.test(trimmed) && !trimmed.startsWith('typedef struct')) {
-        localStructTypes = new Map();
+        localStructTypes.clear();
       }
       if (braceDepth > 0) {
         const localDecl = trimmed.match(/^([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:[;(=])/);
@@ -11971,7 +12178,10 @@ class Cpp98Compiler {
         }
       }
       if (braceDepth > 0 && !isSignatureLine) {
-        lines[i] = line.replace(/\b([A-Za-z_][A-Za-z0-9_]*)\s*\(([^()]*)\)/g, (match, fnName, argsRaw) => {
+        lines[i] = maiaReplaceCb(line, /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(([^()]*)\)/g, (m) => {
+          const match = m[0];
+          const fnName = m[1];
+          const argsRaw = m[2];
           const paramTypes = callableParamTypes.get(String(fnName || '').trim());
           if (!paramTypes || paramTypes.length === 0) return match;
           const args = splitTopLevelArgs(argsRaw || '');
@@ -11995,7 +12205,7 @@ class Cpp98Compiler {
       braceDepth += opens - closes;
       if (braceDepth <= 0) {
         braceDepth = 0;
-        localStructTypes = new Map();
+        localStructTypes.clear();
       }
     }
     out = lines.join('\n');
@@ -12046,34 +12256,39 @@ class Cpp98Compiler {
     }
 
     const emittedHelperNameMap = new Map();
-    out.replace(/\b(maia_[A-Za-z0-9_]+(?:__[A-Za-z0-9_]+)?)\s*\(/g, (_match, emittedName) => {
+    maiaScanRx(out, /\b(maia_[A-Za-z0-9_]+(?:__[A-Za-z0-9_]+)?)\s*\(/g, (m) => {
+      const emittedName = m[1];
       const baseName = String(emittedName || '').replace(/__(?:[A-Za-z_][A-Za-z0-9_]*)$/, '');
       const sourceStyleName = `__${baseName}`;
       if (!emittedHelperNameMap.has(sourceStyleName)) {
         emittedHelperNameMap.set(sourceStyleName, emittedName);
       }
-      return _match;
     });
     const localHelperAliasMap = new Map();
-    out.replace(
+    maiaScanRx(
+      out,
       /(?:^|\n)\s*(?:extern\s+)?(?:[A-Za-z_][A-Za-z0-9_\s\*]*?)\s+(maia_[A-Za-z0-9_]+(?:__[A-Za-z0-9_]+)?)\s*\(/g,
-      (_match, emittedName) => {
-        const helperName = String(emittedName || '').trim();
+      (m) => {
+        const helperName = String(m[1] || '').trim();
         const baseName = helperName.replace(/__(?:[A-Za-z_][A-Za-z0-9_]*)$/, '');
         localHelperAliasMap.set(`__${helperName}`, helperName);
         localHelperAliasMap.set(`__${baseName}`, helperName);
-        return _match;
       }
     );
-    for (const [sourceStyleName, emittedName] of emittedHelperNameMap.entries()) {
+    for (const _entry_9 of emittedHelperNameMap.entries()) {
+      const sourceStyleName = _entry_9[0];
+      const emittedName = _entry_9[1];
       if (!localHelperAliasMap.has(sourceStyleName)) {
         localHelperAliasMap.set(sourceStyleName, emittedName);
       }
     }
     if (localHelperAliasMap.size > 0) {
-      out = out.replace(
+      out = maiaReplaceCb(
+        out,
         /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b(__maia_[A-Za-z0-9_]+)\s*\(/g,
-        (token, helperCallName) => {
+        (m) => {
+          const token = m[0];
+          const helperCallName = m[1];
           if (!helperCallName) return token;
           const mapped = localHelperAliasMap.get(helperCallName);
           return mapped ? `${mapped}(` : token;
@@ -12081,9 +12296,13 @@ class Cpp98Compiler {
       );
     }
     if (/\bReflect__pvpvl\s*\(/.test(out)) {
-      out = out.replace(
+      out = maiaReplaceCb(
+        out,
         /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b__Reflect\s*\(/g,
-        (token) => (token.startsWith('"') || token.startsWith("'") ? token : 'Reflect__pvpvl(')
+        (m) => {
+          const token = m[0];
+          return (token.startsWith('"') || token.startsWith("'") ? token : 'Reflect__pvpvl(');
+        }
       );
     }
     if (stringLikeRuntimeFns.size > 0) {
@@ -12094,18 +12313,18 @@ class Cpp98Compiler {
       }
     }
     const localCharPtrHelpers = new Set();
-    out.replace(/\bchar\*\s+(maia_fn_[A-Za-z0-9_]+(?:__[A-Za-z0-9_]+)?)\s*\(/g, (_match, fnName) => {
-      localCharPtrHelpers.add(String(fnName || '').trim());
-      return _match;
+    maiaScanRx(out, /\bchar\*\s+(maia_fn_[A-Za-z0-9_]+(?:__[A-Za-z0-9_]+)?)\s*\(/g, (m) => {
+      localCharPtrHelpers.add(String(m[1] || '').trim());
     });
     for (const fnName of localCharPtrHelpers) {
       const escaped = String(fnName).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       out = out.replace(new RegExp(`(^|\\n)(\\s*extern\\s+)const\\s+char\\*\\s+${escaped}\\s*\\(`, 'g'), `$1$2char* ${fnName}(`);
     }
 
-    out = out.replace(
+    out = maiaReplaceCb(
+      out,
       /(?:^|\n)\s*int\s+(__maia_console_value_tmp[0-9]+)\s*=\s*([^;]+);\s*\n\s*const char\*\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\(const char\*\)__maia_console_concat2\("([^"]*)",\s*maia_console_to_cstr_bool__i\(\(int\)\(\1\)\)\);\s*/g,
-      (_match, _tempName, callExpr, concatName, labelText) => `\n  const char* ${concatName} = (const char*)__maia_console_concat2("${labelText}", maia_console_to_cstr_bool__i(${String(callExpr || '').trim()}));\n`
+      (m) => `\n  const char* ${m[3]} = (const char*)__maia_console_concat2("${m[4]}", maia_console_to_cstr_bool__i(${String(m[2] || '').trim()}));\n`
     );
     out = out.replace(
       /\(void\)\s*snprintf\(\s*([^,]+?)\s*,\s*256\s*,\s*"%.17g"\s*,\s*([^)]+?)\s*\)\s*;/g,
@@ -12113,9 +12332,8 @@ class Cpp98Compiler {
     );
 
     const intReturningFns = new Set();
-    out.replace(/(?:^|\n)\s*(?:extern\s+)?int\s+([A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\)\s*(?:;|\{)/g, (_match, fnName) => {
-      intReturningFns.add(String(fnName || '').trim());
-      return _match;
+    maiaScanRx(out, /(?:^|\n)\s*(?:extern\s+)?int\s+([A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\)\s*(?:;|\{)/g, (m) => {
+      intReturningFns.add(String(m[1] || '').trim());
     });
     for (const fnName of intReturningFns) {
       const escaped = String(fnName).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -12124,12 +12342,13 @@ class Cpp98Compiler {
         `int $1 = (int)(${fnName}($2));`
       );
     }
-    out = out.replace(
+    out = maiaReplaceCb(
+      out,
       /\bint\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\(int\)\(([A-Za-z_][A-Za-z0-9_]*)\(([^;]*)\)\);/g,
-      (match, localName, fnName, argsText) => (
-        intReturningFns.has(String(fnName || '').trim())
-          ? `int ${localName} = ${fnName}(${argsText});`
-          : match
+      (m) => (
+        intReturningFns.has(String(m[2] || '').trim())
+          ? `int ${m[1]} = ${m[2]}(${m[3]});`
+          : m[0]
       )
     );
 
@@ -12182,7 +12401,7 @@ class Cpp98Compiler {
           mark(`candidate-${i}-parser-created`);
 
           //parser.parse();
-          collector.parse(parser, candidate.text);
+          parser.parse();
           mark(`candidate-${i}-parse`);
 
           if (!collector.root) {
@@ -12190,7 +12409,7 @@ class Cpp98Compiler {
           }
 
           mark(`candidate-${i}-done`);
-          return { collector, candidate, usedNormalized: candidate.text !== source };
+          return { root: collector.root, collector, candidate, usedNormalized: candidate.text !== source };
         } catch (err) {
           mark(`candidate-${i}-failed`);
           lastErr = err;
@@ -12205,7 +12424,7 @@ class Cpp98Compiler {
     mark('strict-parser-created');
     
     //parser.parse();
-    collector.parse(parser, source);
+    parser.parse();
     mark('strict-parse');
 
     if (!collector.root) {
@@ -12213,6 +12432,7 @@ class Cpp98Compiler {
     }
 
     return {
+      root: collector.root,
       collector,
       candidate: { text: source, label: 'Parser: ok' },
       usedNormalized: false
@@ -12252,10 +12472,12 @@ class Cpp98Compiler {
     };
 
     try {
-      const { collector, candidate, usedNormalized } = this.collectParseTree(source);
+      const parsedTreeInfo = this.collectParseTree(source);
+      const candidate = parsedTreeInfo.candidate;
+      const usedNormalized = parsedTreeInfo.usedNormalized;
       mark('collectParseTree');
       console.log(candidate.label);
-      const sema = new SemanticAnalyzer(collector.root, { source, astStrict });
+      const sema = new SemanticAnalyzer(parsedTreeInfo.root, { source, astStrict });
       const analysis = sema.analyze();
       mark('semantic');
       if (!astStrict || (this.options && this.options.sourceHints)) {
@@ -12271,7 +12493,8 @@ class Cpp98Compiler {
     console.log(`Parser falhou (${lastErr ? lastErr.message : 'erro desconhecido'}).`);
     if (!astStrict || (this.options && this.options.legacyFallback)) {
       console.log('Usando fallback simples.');
-      const fallback = new SimpleAnalyzer(this.filePath).analyze();
+      const fallbackAnalyzer = new SimpleAnalyzer(this.filePath);
+      const fallback = fallbackAnalyzer.analyze();
       mark('legacyFallback');
       return fallback;
     }
@@ -12283,7 +12506,8 @@ class Cpp98Compiler {
 
     const nsMap = inferClassNamespaceMap(source);
     const fnNsMap = inferFunctionNamespaceMap(source);
-    const fallback = new SimpleAnalyzer(this.filePath).analyze();
+    const fallbackAnalyzer = new SimpleAnalyzer(this.filePath);
+    const fallback = fallbackAnalyzer.analyze();
 
     if (Array.isArray(analysis.functions) && analysis.functions.length > 0) {
       analysis.functions = analysis.functions.map((fn) => {
@@ -12323,9 +12547,11 @@ class Cpp98Compiler {
       return `${fn.name}(${sig})`;
     };
 
+    const analysisClasses = analysis.classes;
+    const fallbackClasses = fallback.classes;
     const knownFunctionClassTypes = new Set([
-      ...(analysis.classes instanceof Map ? Array.from(analysis.classes.keys()) : []),
-      ...(fallback.classes instanceof Map ? Array.from(fallback.classes.keys()) : [])
+      ...(analysisClasses instanceof Map ? Array.from(analysisClasses.keys()) : []),
+      ...(fallbackClasses instanceof Map ? Array.from(fallbackClasses.keys()) : [])
     ]);
     const hasInformativeFunctionTypeText = (typeText) => {
       const raw = String(typeText || '').trim();
@@ -12342,17 +12568,17 @@ class Cpp98Compiler {
         || normalized === 'void'
         || knownFunctionClassTypes.has(normalized);
     };
-    const functionArity = (fn) => (Array.isArray(fn?.params) ? fn.params.length : 0);
+    const functionArity = (fn) => (Array.isArray((fn ? fn.params : undefined)) ? fn.params.length : 0);
     const bodyKeyForFn = (fn) => functionBodyKey(fn && fn.bodyText);
     const shouldPreferHintedFunctionSignature = (current, hint) => {
       if (!hint) return false;
-      const currentParams = Array.isArray(current?.params) ? current.params : [];
-      const hintParams = Array.isArray(hint?.params) ? hint.params : [];
+      const currentParams = Array.isArray((current ? current.params : undefined)) ? current.params : [];
+      const hintParams = Array.isArray((hint ? hint.params : undefined)) ? hint.params : [];
       if (currentParams.length !== hintParams.length) return true;
-      if (currentParams.some((param) => !hasInformativeFunctionTypeText(param?.type))) return true;
-      if (!hasInformativeFunctionTypeText(current?.returnType)) return true;
-      const currentReturn = String(current?.returnType || '').trim();
-      const hintReturn = String(hint?.returnType || '').trim();
+      if (currentParams.some((param) => !hasInformativeFunctionTypeText((param ? param.type : undefined)))) return true;
+      if (!hasInformativeFunctionTypeText((current ? current.returnType : undefined))) return true;
+      const currentReturn = String((current ? current.returnType : undefined) || '').trim();
+      const hintReturn = String((hint ? hint.returnType : undefined) || '').trim();
       if (currentReturn === 'int' && hasInformativeFunctionTypeText(hintReturn) && hintReturn !== 'int') return true;
       return false;
     };
@@ -12370,15 +12596,15 @@ class Cpp98Compiler {
       if (directMatch) return directMatch;
       if (directCandidates.length === 1) return directCandidates[0];
 
-      const targetName = String(targetFn?.name || '').trim();
+      const targetName = String((targetFn ? targetFn.name : undefined) || '').trim();
       const nameArityKey = `${targetName}/${functionArity(targetFn)}`;
       const broadCandidates = Array.isArray(fallbackByNameArity.get(nameArityKey))
         ? fallbackByNameArity.get(nameArityKey)
         : [];
       if (broadCandidates.length === 0) return null;
 
-      const hasMalformedSignature = !hasInformativeFunctionTypeText(targetFn?.returnType)
-        || (Array.isArray(targetFn?.params) ? targetFn.params : []).some((param) => !hasInformativeFunctionTypeText(param?.type));
+      const hasMalformedSignature = !hasInformativeFunctionTypeText((targetFn ? targetFn.returnType : undefined))
+        || (Array.isArray((targetFn ? targetFn.params : undefined)) ? targetFn.params : []).some((param) => !hasInformativeFunctionTypeText((param ? param.type : undefined)));
       if (!hasMalformedSignature && directCandidates.length > 0) return null;
 
       return pickFunctionHintByBody(broadCandidates, targetFn);
@@ -12393,7 +12619,7 @@ class Cpp98Compiler {
         const list = fallbackByLooseKey.get(key) || [];
         list.push(fn);
         fallbackByLooseKey.set(key, list);
-        const nameArityKey = `${String(fn?.name || '').trim()}/${functionArity(fn)}`;
+        const nameArityKey = `${String((fn ? fn.name : undefined) || '').trim()}/${functionArity(fn)}`;
         const nameArityList = fallbackByNameArity.get(nameArityKey) || [];
         nameArityList.push(fn);
         fallbackByNameArity.set(nameArityKey, nameArityList);
@@ -12409,16 +12635,16 @@ class Cpp98Compiler {
         const preferHintedSignature = shouldPreferHintedFunctionSignature(fn, hinted);
         const hasInformativeTrueBoolean = (value) => value === true;
         const hasInformativeSimpleReturnExpr = (expr) => Boolean(String(expr || '').trim());
-        const hasInformativeSimpleReturnCall = (callInfo) => Boolean(String(callInfo?.callee || '').trim());
+        const hasInformativeSimpleReturnCall = (callInfo) => Boolean(String((callInfo ? callInfo.callee : undefined) || '').trim());
         const hasInformativeSimpleIfReturn = (info) => {
           if (!info || typeof info !== 'object') return false;
           if (info.kind !== 'var_cmp') return false;
           const leftName = String(info.leftName || '').trim();
           const op = String(info.op || '').trim();
           if (!leftName || !['==', '!=', '<', '<=', '>', '>='].includes(op)) return false;
-          const rightValue = info.right?.kind === 'const'
-            ? String(info.right?.value ?? '').trim()
-            : String(info.right?.name || '').trim();
+          const rightValue = (info.right ? info.right.kind : undefined) === 'const'
+            ? String((info.right && info.right.value !== undefined && info.right.value !== null) ? info.right.value : '').trim()
+            : String((info.right ? info.right.name : undefined) || '').trim();
           if (!rightValue) return false;
           return Number.isInteger(info.thenValue) && Number.isInteger(info.elseValue);
         };
@@ -12428,18 +12654,18 @@ class Cpp98Compiler {
           const returnExpr = String(info.returnExpr || '').trim();
           if (locals.length === 0 || !returnExpr) return false;
           return locals.every((local) => {
-            const type = String(local?.type || '').trim();
-            const name = String(local?.name || '').trim();
-            const initExpr = String(local?.initExpr || '').trim();
+            const type = String((local ? local.type : undefined) || '').trim();
+            const name = String((local ? local.name : undefined) || '').trim();
+            const initExpr = String((local ? local.initExpr : undefined) || '').trim();
             return Boolean(type && name && initExpr);
           });
         };
         const hasInformativeSimpleMethodCmpReturn = (info) => {
           if (!info || typeof info !== 'object') return false;
-          const localType = String(info.local?.type || '').trim();
-          const localName = String(info.local?.name || '').trim();
+          const localType = String((info.local ? info.local.type : undefined) || '').trim();
+          const localName = String((info.local ? info.local.name : undefined) || '').trim();
           if (!localType || !localName) return false;
-          const ctorArgs = Array.isArray(info.local?.ctorArgs) ? info.local.ctorArgs : [];
+          const ctorArgs = Array.isArray((info.local ? info.local.ctorArgs : undefined)) ? info.local.ctorArgs : [];
           if (!ctorArgs.every((n) => Number.isInteger(n))) return false;
           if (!['==', '!=', '<', '<=', '>', '>='].includes(String(info.op || '').trim())) return false;
           if (!Number.isInteger(info.rhsValue) || !Number.isInteger(info.thenValue) || !Number.isInteger(info.elseValue)) return false;
@@ -12451,11 +12677,11 @@ class Cpp98Compiler {
         };
         const hasInformativeSimpleIndexedObjectCmpReturn = (info) => {
           if (!info || typeof info !== 'object') return false;
-          if (!String(info.local?.type || '').trim() || !String(info.local?.name || '').trim()) return false;
+          if (!String((info.local ? info.local.type : undefined) || '').trim() || !String((info.local ? info.local.name : undefined) || '').trim()) return false;
           const assignments = Array.isArray(info.assignments) ? info.assignments : [];
           if (assignments.length === 0) return false;
-          if (!assignments.every((a) => Number.isInteger(a?.index) && Number.isInteger(a?.value))) return false;
-          if (!Number.isInteger(info.sumIndexes?.a) || !Number.isInteger(info.sumIndexes?.b)) return false;
+          if (!assignments.every((a) => Number.isInteger((a ? a.index : undefined)) && Number.isInteger((a ? a.value : undefined)))) return false;
+          if (!Number.isInteger((info.sumIndexes ? info.sumIndexes.a : undefined)) || !Number.isInteger((info.sumIndexes ? info.sumIndexes.b : undefined))) return false;
           if (!['==', '!=', '<', '<=', '>', '>='].includes(String(info.op || '').trim())) return false;
           return Number.isInteger(info.rhsValue) && Number.isInteger(info.thenValue) && Number.isInteger(info.elseValue);
         };
@@ -12477,10 +12703,10 @@ class Cpp98Compiler {
           ? hinted.simpleIndexedObjectCmpReturn
           : null;
 
-        const currentCallNs = Array.isArray(fn.simpleReturnCall?.calleeNamespacePath)
+        const currentCallNs = Array.isArray((fn.simpleReturnCall ? fn.simpleReturnCall.calleeNamespacePath : undefined))
           ? fn.simpleReturnCall.calleeNamespacePath
           : [];
-        const hintedCallNs = Array.isArray(hinted.simpleReturnCall?.calleeNamespacePath)
+        const hintedCallNs = Array.isArray((hinted.simpleReturnCall ? hinted.simpleReturnCall.calleeNamespacePath : undefined))
           ? hinted.simpleReturnCall.calleeNamespacePath
           : [];
 
@@ -12520,10 +12746,12 @@ class Cpp98Compiler {
     }
 
     if (analysis.classes instanceof Map && fallback.classes instanceof Map) {
+      const analysisClassesMap = analysis.classes;
+      const fallbackClassesMap = fallback.classes;
       const bodyKeyFor = (bodyText) => functionBodyKey(bodyText);
       const knownClassTypeNames = new Set([
-        ...Array.from(analysis.classes.keys()),
-        ...Array.from(fallback.classes.keys())
+        ...Array.from(analysisClassesMap.keys()),
+        ...Array.from(fallbackClassesMap.keys())
       ]);
       const effectiveParamTypes = (params) => {
         const list = Array.isArray(params) ? params.filter(Boolean) : [];
@@ -12547,18 +12775,18 @@ class Cpp98Compiler {
       };
       const shouldPreferHintedCallable = (current, hint, includeReturnType) => {
         if (!hint) return false;
-        const currentParams = Array.isArray(current?.params) ? current.params : [];
-        const hintParams = Array.isArray(hint?.params) ? hint.params : [];
+        const currentParams = Array.isArray((current ? current.params : undefined)) ? current.params : [];
+        const hintParams = Array.isArray((hint ? hint.params : undefined)) ? hint.params : [];
         if (currentParams.length !== hintParams.length) return true;
-        if (currentParams.some((param) => !hasInformativeTypeText(param?.type))) return true;
-        if (includeReturnType && !hasInformativeTypeText(current?.returnType)) return true;
+        if (currentParams.some((param) => !hasInformativeTypeText((param ? param.type : undefined)))) return true;
+        if (includeReturnType && !hasInformativeTypeText((current ? current.returnType : undefined))) return true;
         return false;
       };
       const canonicalMethodHintName = (name) => String(name || '')
         .replace(/operator\s*\[\s*\]/g, 'operator_subscript')
         .replace(/operator=/g, 'operator_assign')
         .trim();
-      const methodLooseKey = (method) => `${method?.name || ''}(${effectiveParamTypes(method?.params).join(',')})`;
+      const methodLooseKey = (method) => `${(method ? method.name : undefined) || ''}(${effectiveParamTypes((method ? method.params : undefined)).join(',')})`;
       const chooseClassCallableHint = (candidates, target) => {
         if (!Array.isArray(candidates) || candidates.length === 0) return null;
         if (candidates.length === 1) return candidates[0];
@@ -12573,27 +12801,31 @@ class Cpp98Compiler {
         const sigMatches = candidates.filter((candidate) => methodLooseKey(candidate) === targetKey);
         if (sigMatches.length === 1) return sigMatches[0];
 
-        const arity = effectiveParamTypes(target?.params).length;
-        const arityMatches = candidates.filter((candidate) => effectiveParamTypes(candidate?.params).length === arity);
+        const arity = effectiveParamTypes((target ? target.params : undefined)).length;
+        const arityMatches = candidates.filter((candidate) => effectiveParamTypes((candidate ? candidate.params : undefined)).length === arity);
         return arityMatches.length === 1 ? arityMatches[0] : null;
       };
 
       const isClassAstComplete = (cls) => (
-        Array.isArray(cls?.members) && cls.members.length > 0
-        && Array.isArray(cls?.methods) && cls.methods.length > 0
-        && Array.isArray(cls?.constructors) && cls.constructors.length > 0
+        Array.isArray((cls ? cls.members : undefined)) && cls.members.length > 0
+        && Array.isArray((cls ? cls.methods : undefined)) && cls.methods.length > 0
+        && Array.isArray((cls ? cls.constructors : undefined)) && cls.constructors.length > 0
       );
       const hasAstLoweringCoverage = (cls) => {
-        const methods = Array.isArray(cls?.methods) ? cls.methods : [];
-        const ctors = Array.isArray(cls?.constructors) ? cls.constructors : [];
+        const methods = Array.isArray((cls ? cls.methods : undefined)) ? cls.methods : [];
+        const ctors = Array.isArray((cls ? cls.constructors : undefined)) ? cls.constructors : [];
         if (methods.length === 0 || ctors.length === 0) return false;
-        return methods.every((m) => Boolean(m?.lowering))
-          && ctors.every((c) => Boolean(c?.lowering));
+        return methods.every((m) => Boolean((m ? m.lowering : undefined)))
+          && ctors.every((c) => Boolean((c ? c.lowering : undefined)));
       };
 
-      for (const [className, cls] of analysis.classes.entries()) {
+      for (const _entry_10 of analysis.classes.entries()) {
+
+        const className = _entry_10[0];
+
+        const cls = _entry_10[1];
         if (isClassAstComplete(cls) && hasAstLoweringCoverage(cls)) continue;
-        const fallbackCls = fallback.classes.get(className);
+        const fallbackCls = fallbackClassesMap.get(className);
         if (!fallbackCls) continue;
 
         const fallbackMethodsByName = new Map();
@@ -12654,7 +12886,8 @@ class Cpp98Compiler {
 
       // While parser normalization is still required for some sources, keep fallback
       // namespace/signature metadata as canonical and enrich it with AST body-derived hints.
-      const mergedFns = fallback.functions.map((fn) => {
+      const fbFunctions = fallback.functions;
+      const mergedFns = fbFunctions.map((fn) => {
         const candidates = astByLooseKey.get(functionLooseKey(fn)) || [];
         const astFn = candidates.length === 1 ? candidates[0] : null;
         const fallbackReturnType = normalizeTypeText(fn.returnType || '');
@@ -12671,7 +12904,7 @@ class Cpp98Compiler {
           const list = effectiveParams(params);
           if (list.length === 0) return true;
           return list.some((p) => {
-            const t = normalizeTypeText(p?.type || '');
+            const t = normalizeTypeText((p ? p.type : undefined) || '');
             return Boolean(t) && t !== 'template';
           });
         };
@@ -12687,7 +12920,7 @@ class Cpp98Compiler {
         const useFallbackParams = fallbackParams.length > 0 && hasInformativeParams(fallbackParams);
         const mergedParams = useFallbackParams ? fallbackParams : astParams;
         const hasInformativeSimpleReturnCall = (callInfo) => {
-          const callee = String(callInfo?.callee || '').trim();
+          const callee = String((callInfo ? callInfo.callee : undefined) || '').trim();
           return Boolean(callee);
         };
         const astSimpleReturnCall = hasInformativeSimpleReturnCall(astFn && astFn.simpleReturnCall)
@@ -12710,10 +12943,10 @@ class Cpp98Compiler {
           const op = String(info.op || '').trim();
           const validOp = new Set(['==', '!=', '<', '<=', '>', '>=']);
           if (!leftName || !validOp.has(op)) return false;
-          const rightKind = String(info.right?.kind || '').trim();
+          const rightKind = String((info.right ? info.right.kind : undefined) || '').trim();
           const rightValue = rightKind === 'const'
-            ? String(info.right?.value ?? '').trim()
-            : String(info.right?.name || '').trim();
+            ? String((info.right && info.right.value !== undefined && info.right.value !== null) ? info.right.value : '').trim()
+            : String((info.right ? info.right.name : undefined) || '').trim();
           if (!rightValue) return false;
           return Number.isInteger(info.thenValue) && Number.isInteger(info.elseValue);
         };
@@ -12730,9 +12963,9 @@ class Cpp98Compiler {
           const returnExpr = String(info.returnExpr || '').trim();
           if (locals.length === 0 || !returnExpr) return false;
           return locals.every((local) => {
-            const type = String(local?.type || '').trim();
-            const name = String(local?.name || '').trim();
-            const initExpr = String(local?.initExpr || '').trim();
+            const type = String((local ? local.type : undefined) || '').trim();
+            const name = String((local ? local.name : undefined) || '').trim();
+            const initExpr = String((local ? local.initExpr : undefined) || '').trim();
             return Boolean(type && name && initExpr);
           });
         };
@@ -12744,10 +12977,10 @@ class Cpp98Compiler {
           : null;
         const hasInformativeSimpleMethodCmpReturn = (info) => {
           if (!info || typeof info !== 'object') return false;
-          const localType = String(info.local?.type || '').trim();
-          const localName = String(info.local?.name || '').trim();
+          const localType = String((info.local ? info.local.type : undefined) || '').trim();
+          const localName = String((info.local ? info.local.name : undefined) || '').trim();
           if (!localType || !localName) return false;
-          const ctorArgs = Array.isArray(info.local?.ctorArgs) ? info.local.ctorArgs : [];
+          const ctorArgs = Array.isArray((info.local ? info.local.ctorArgs : undefined)) ? info.local.ctorArgs : [];
           if (!ctorArgs.every((n) => Number.isInteger(n))) return false;
 
           const op = String(info.op || '').trim();
@@ -12775,17 +13008,17 @@ class Cpp98Compiler {
           : null;
         const hasInformativeSimpleIndexedObjectCmpReturn = (info) => {
           if (!info || typeof info !== 'object') return false;
-          const localType = String(info.local?.type || '').trim();
-          const localName = String(info.local?.name || '').trim();
+          const localType = String((info.local ? info.local.type : undefined) || '').trim();
+          const localName = String((info.local ? info.local.name : undefined) || '').trim();
           if (!localType || !localName) return false;
 
           const assignments = Array.isArray(info.assignments) ? info.assignments : [];
           if (assignments.length === 0) return false;
-          if (!assignments.every((assign) => Number.isInteger(assign?.index) && Number.isInteger(assign?.value))) {
+          if (!assignments.every((assign) => Number.isInteger((assign ? assign.index : undefined)) && Number.isInteger((assign ? assign.value : undefined)))) {
             return false;
           }
 
-          if (!Number.isInteger(info.sumIndexes?.a) || !Number.isInteger(info.sumIndexes?.b)) return false;
+          if (!Number.isInteger((info.sumIndexes ? info.sumIndexes.a : undefined)) || !Number.isInteger((info.sumIndexes ? info.sumIndexes.b : undefined))) return false;
           const op = String(info.op || '').trim();
           if (!['==', '!=', '<', '<=', '>', '>='].includes(op)) return false;
           if (!Number.isInteger(info.rhsValue) || !Number.isInteger(info.thenValue) || !Number.isInteger(info.elseValue)) {
@@ -12830,20 +13063,20 @@ class Cpp98Compiler {
           simpleMethodCmpReturn: astSimpleMethodCmpReturn || fallbackSimpleMethodCmpReturn || null,
           simpleIndexedObjectCmpReturn: astSimpleIndexedObjectCmpReturn || fallbackSimpleIndexedObjectCmpReturn || null,
           resourceDeterministicHint: astResourceDeterministicHint || fallbackResourceDeterministicHint,
-          deterministicNoParamI32Return: astDeterministicNoParamI32Return ?? fallbackDeterministicNoParamI32Return ?? null
+          deterministicNoParamI32Return: (astDeterministicNoParamI32Return !== undefined && astDeterministicNoParamI32Return !== null) ? astDeterministicNoParamI32Return : ((fallbackDeterministicNoParamI32Return !== undefined && fallbackDeterministicNoParamI32Return !== null) ? fallbackDeterministicNoParamI32Return : null)
         };
       });
 
       const astOnlyFns = astFns.filter((fn) => {
         if (fallbackLooseKeys.has(functionLooseKey(fn))) return false;
-        const fnParams = Array.isArray(fn?.params) ? fn.params : [];
-        const hasMalformedSignature = fnParams.some((param) => !hasInformativeFunctionTypeText(param?.type))
-          || !hasInformativeFunctionTypeText(fn?.returnType);
+        const fnParams = Array.isArray((fn ? fn.params : undefined)) ? fn.params : [];
+        const hasMalformedSignature = fnParams.some((param) => !hasInformativeFunctionTypeText((param ? param.type : undefined)))
+          || !hasInformativeFunctionTypeText((fn ? fn.returnType : undefined));
         if (!hasMalformedSignature) return true;
-        const fnName = String(fn?.name || '').trim();
+        const fnName = String((fn ? fn.name : undefined) || '').trim();
         const fnBodyKey = bodyKeyForFn(fn);
         return !fallbackFns.some((candidate) => {
-          if (String(candidate?.name || '').trim() !== fnName) return false;
+          if (String((candidate ? candidate.name : undefined) || '').trim() !== fnName) return false;
           if (functionArity(candidate) !== functionArity(fn)) return false;
           return bodyKeyForFn(candidate) === fnBodyKey;
         });
@@ -12858,7 +13091,11 @@ class Cpp98Compiler {
       return;
     }
 
-    for (const [className, cls] of analysis.classes) {
+    for (const _entry_11 of analysis.classes) {
+
+      const className = _entry_11[0];
+
+      const cls = _entry_11[1];
       if (!cls) continue;
 
       const inferredNs = nsMap.get(className);
@@ -12869,27 +13106,28 @@ class Cpp98Compiler {
       if (Array.isArray(cls.members) && cls.members.length > 0
         && Array.isArray(cls.methods) && cls.methods.length > 0
         && Array.isArray(cls.constructors) && cls.constructors.length > 0
-        && cls.methods.every((m) => Boolean(m?.lowering))
-        && cls.constructors.every((c) => Boolean(c?.lowering))) {
+        && cls.methods.every((m) => Boolean((m ? m.lowering : undefined)))
+        && cls.constructors.every((c) => Boolean((c ? c.lowering : undefined)))) {
         continue;
       }
 
-      const hinted = fallback.classes.get(className);
+      const fbClassesHint = fallback.classes;
+      const hinted = fbClassesHint.get(className);
       if (!hinted) continue;
 
       const ctorKey = (ctor) => {
-        const sig = (ctor?.params || []).map((p) => normalizeTypeText(p?.type || '')).join(',');
+        const sig = ((ctor ? ctor.params : undefined) || []).map((p) => normalizeTypeText((p ? p.type : undefined) || '')).join(',');
         return `${className}(${sig})`;
       };
 
       const methodKey = (method) => {
-        const sig = (method?.params || []).map((p) => normalizeTypeText(p?.type || '')).join(',');
-        return `${method?.name || ''}(${sig})`;
+        const sig = ((method ? method.params : undefined) || []).map((p) => normalizeTypeText((p ? p.type : undefined) || '')).join(',');
+        return `${(method ? method.name : undefined) || ''}(${sig})`;
       };
 
       const hasInformativeMembers = Array.isArray(cls.members)
         && cls.members.some((member) => {
-          const memberName = String(member?.name || '').trim();
+          const memberName = String((member ? member.name : undefined) || '').trim();
           return Boolean(memberName) && memberName !== '__field';
         });
 
@@ -12912,7 +13150,10 @@ class Cpp98Compiler {
       }
 
       if ((!cls.constructors || cls.constructors.length === 0) && hinted.constructors && hinted.constructors.length > 0) {
-        cls.constructors = hinted.constructors.map((c) => ({ ...c, params: (c.params || []).map((p) => ({ ...p })) }));
+        cls.constructors = hinted.constructors.map((c) => {
+          const clonedParams = (c.params || []).map((p) => ({ name: p.name, type: p.type, defaultValue: p.defaultValue }));
+          return { ...c, params: clonedParams };
+        });
       } else if (Array.isArray(cls.constructors) && Array.isArray(hinted.constructors)) {
         const hintedCtorsByKey = new Map(hinted.constructors.map((c) => [ctorKey(c), c]));
         cls.constructors = cls.constructors.map((c) => {

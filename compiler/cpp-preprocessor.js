@@ -13,6 +13,28 @@
 const fs = require('fs');
 const path = require('path');
 
+function ppReplaceCb(str, rx, cb) {
+  const s = String(str || '');
+  rx.lastIndex = 0;
+  const parts = [];
+  let last = 0;
+  let m;
+  while ((m = rx.exec(s)) !== null) {
+    parts.push(s.slice(last, m.index));
+    parts.push(String(cb(m)));
+    last = m.index + m[0].length;
+    if (m[0].length === 0) {
+      if (last >= s.length) break;
+      parts.push(s[last]);
+      last += 1;
+      rx.lastIndex = last;
+    }
+  }
+  if (last === 0 && parts.length === 0) return s;
+  parts.push(s.slice(last));
+  return parts.join('');
+}
+
 function dedupeExistingDirs(dirs) {
   const seen = new Set();
   const out = [];
@@ -156,7 +178,7 @@ class CppPreprocessor {
       throw new Error('Include depth exceeded (circular include?)');
     }
 
-    const rawLines = source.split('\n');
+    const rawLines = String(source || '').split('\n');
     const lines = this.joinContinuationLines(rawLines);
     const result = [];
 
@@ -436,21 +458,27 @@ class CppPreprocessor {
     let prev;
     do {
       prev = pasted;
-      pasted = pasted.replace(/(\w+)\s*##\s*(\w+)/g, (match, left, right) => {
+      pasted = ppReplaceCb(pasted, /(\w+)\s*##\s*(\w+)/g, (m) => {
+        const left = m[1];
+        const right = m[2];
         const li = params.indexOf(left);
         const ri = params.indexOf(right);
         const l = li !== -1 ? rawArgs[li] : left;
         const r = ri !== -1 ? rawArgs[ri] : right;
-        return l + r;
+        return `${l}${r}`;
       });
     } while (pasted !== prev);
     result = pasted;
 
     // Phase 3: substitute params with pre-expanded arg values
-    for (let pi = 0; pi < params.length; pi++) {
-      const param = params[pi];
-      const val = expandArgs[pi];
-      result = result.replace(new RegExp(`\\b${param}\\b`, 'g'), val);
+    if (params.length > 0) {
+      result = ppReplaceCb(result, /\b([A-Za-z_][A-Za-z0-9_]*)\b/g, (m) => {
+        const tok = m[0];
+        for (let pi = 0; pi < params.length; pi++) {
+          if (params[pi] === tok) return expandArgs[pi];
+        }
+        return tok;
+      });
     }
 
     return result;
