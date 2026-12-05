@@ -123,7 +123,7 @@ try {
     }
   }
   const dynamic=path.join(temporary,'dynamic.cpp');
-  fs.writeFileSync(dynamic,'int init(void){return 19;} int tick(void){static int n=init(); return ++n;} int main(void){return tick()!=20;}');
+  fs.writeFileSync(dynamic,'int init(void){return 19;} int tick(void){static int n=init(); return ++n;} int main(void){return tick()!=20;}\n');
   const dynamicNative=path.join(temporary,'dynamic-native');
   execFileSync(process.env.CXX||'clang++',['-std=c++98','-pedantic-errors',dynamic,'-o',dynamicNative]);
   execFileSync(dynamicNative);

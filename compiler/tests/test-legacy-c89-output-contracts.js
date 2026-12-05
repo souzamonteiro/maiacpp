@@ -81,7 +81,7 @@ try {
   emitter.em.line('if(trace!=12||afterFirst!=1||afterSecond!=12||first.value!=1||second.value!=12)return 1;');
   emitter.em.line('return 0;');emitter.closeStructuredLocalScopes(scopes);
   emitter.em.level--;emitter.em.line('}');
-  const scheduled=emitter.em.code();
+  const scheduled=emitter.em.code() + '\n';
   const scheduledFile=path.join(temporary,'constructors.c'),scheduledExe=path.join(temporary,'constructors');
   fs.writeFileSync(scheduledFile,scheduled);
   execFileSync(process.env.CC||'clang',['-std=c89','-pedantic-errors',scheduledFile,'-o',scheduledExe],{stdio:'pipe'});

@@ -101,7 +101,6 @@ function stripModuleWrapper(src) {
   // Strip `if (require.main === module) { ... }` at end of cpp-compiler.js
   out = out.replace(/if\s*\(\s*require\.main\s*===\s*module\s*\)\s*\{[\s\S]*?\n\}\s*(?=\n*module\.exports)/m, '');
   out = out.replace(/module\.exports\s*=\s*[\s\S]*$/, '');
-  out = removeTryKeywordBlocks(out);
   return out;
 }
 

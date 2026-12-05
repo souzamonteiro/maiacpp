@@ -76,7 +76,7 @@ try {
   for(let repeat=0;repeat<40;++repeat){assert.equal(e.sample(),1,name);assert.equal(e.__stack_ptr.value,stack);assert.equal(e.memory.buffer.byteLength,memory);}
   console.log('PASS native C++98/emitted C89 ASan/UBSan and WASM: '+name);
  }
- for(const [name,declaration,diagnostic]of negative){const input=path.join(temporary,'negative.cpp');fs.writeFileSync(input,'struct Base{int base;};int init(){return 19;}int main(){'+declaration+'return 0;}');
+ for(const [name,declaration,diagnostic]of negative){const input=path.join(temporary,'negative.cpp');fs.writeFileSync(input,'struct Base{int base;};int init(){return 19;}int main(){'+declaration+'return 0;}\n');
   // These are valid C++98 inputs, deliberately beyond this bounded plain path.
   execFileSync(process.env.CXX||'clang++',['-std=c++98','-pedantic-errors','-fsyntax-only',input]);
   assert.throws(()=>new Cpp98Compiler(input,{astStrict:true,legacyFunctionHints:false}).compile(),diagnostic,name);console.log('PASS explicit unsupported diagnostic: '+name);
