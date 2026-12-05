@@ -1132,19 +1132,46 @@ function stripNamespaceBlocks(segment) {
 
 function stripFunctionBlocks(segment) {
   const text = String(segment || '');
+  const n = text.length;
   const out = [];
-  const fnRx = /(^|[;\n])\s*[A-Za-z_][A-Za-z0-9_:<>\s\*&]*\s+[A-Za-z_][A-Za-z0-9_]*\s*\(((?:[^()]|\([^()]*\))*)\)\s*(?:const\s*)?\{/g;
   let lastIndex = 0;
-  let m;
-  while ((m = fnRx.exec(text)) !== null) {
-    const mIndex = m.index | 0;
-    const open = mIndex + lastIndexOfChar(String(m[0] || ''), '{');
-    const close = findMatchingBrace(text, open);
-    if (close < 0) continue;
-    out.push(text.slice(lastIndex, open));
-    out.push('\n');
-    lastIndex = close + 1;
-    fnRx.lastIndex = close + 1;
+  let i = 0;
+  while (i < n) {
+    const ch = text[i];
+    if (ch === '"' || ch === "'") {
+      i = skipQuotedLiteral(text, i);
+      continue;
+    }
+    if (ch === '/' && i + 1 < n && text[i + 1] === '/') {
+      const nl = text.indexOf('\n', i + 2);
+      i = nl < 0 ? n : nl + 1;
+      continue;
+    }
+    if (ch === '/' && i + 1 < n && text[i + 1] === '*') {
+      const end = text.indexOf('*/', i + 2);
+      i = end < 0 ? n : end + 2;
+      continue;
+    }
+    if (ch === '{') {
+      let k = i - 1;
+      while (k >= lastIndex && (text[k] === ' ' || text[k] === '\t' || text[k] === '\n' || text[k] === '\r')) k -= 1;
+      if (k >= lastIndex + 4 && text.slice(k - 4, k + 1) === 'const'
+          && (k - 5 < lastIndex || !/[A-Za-z0-9_]/.test(text[k - 5]))) {
+        k -= 5;
+        while (k >= lastIndex && (text[k] === ' ' || text[k] === '\t' || text[k] === '\n' || text[k] === '\r')) k -= 1;
+      }
+      if (k >= lastIndex && text[k] === ')') {
+        const close = findMatchingBrace(text, i);
+        if (close >= 0) {
+          out.push(text.slice(lastIndex, i));
+          out.push('\n');
+          i = close + 1;
+          lastIndex = i;
+          continue;
+        }
+      }
+    }
+    i += 1;
   }
   out.push(text.slice(lastIndex));
   return out.join('');
@@ -3591,7 +3618,11 @@ class CppToCTranspiler {
   }
 
   extractBuiltinTypedefs(sourceText) {
-    const clean = stripFunctionBlocks(stripClassLikeBlocks(String(sourceText || '')))
+    const key = String(sourceText || '');
+    if (this._cachedBuiltinTypedefsSource === key && this._cachedBuiltinTypedefs) {
+      return this._cachedBuiltinTypedefs;
+    }
+    const clean = stripFunctionBlocks(stripClassLikeBlocks(key))
       .replace(/\/\*[\s\S]*?\*\//g, '')
       .replace(/\/\/.*$/gm, '');
     const out = [];
@@ -3605,20 +3636,33 @@ class CppToCTranspiler {
         out.push(text);
       }
     }
+    this._cachedBuiltinTypedefsSource = key;
+    this._cachedBuiltinTypedefs = out;
     return out;
   }
 
   extractBuiltinTypedefNames(sourceText) {
-    return this.extractBuiltinTypedefs(sourceText)
+    const key = String(sourceText || '');
+    if (this._cachedBuiltinTypedefNamesSource === key && this._cachedBuiltinTypedefNames) {
+      return this._cachedBuiltinTypedefNames;
+    }
+    const out = this.extractBuiltinTypedefs(key)
       .map((line) => {
         const m = String(line || '').match(/^typedef\s+.+\s+([A-Za-z_][A-Za-z0-9_]*)\s*;\s*$/);
         return m ? m[1] : null;
       })
       .filter(Boolean);
+    this._cachedBuiltinTypedefNamesSource = key;
+    this._cachedBuiltinTypedefNames = out;
+    return out;
   }
 
   extractSimpleGlobalNames(sourceText) {
-    const clean = stripFunctionBlocks(stripClassLikeBlocks(String(sourceText || '')))
+    const key = String(sourceText || '');
+    if (this._cachedSimpleGlobalNamesSource === key && this._cachedSimpleGlobalNames) {
+      return this._cachedSimpleGlobalNames;
+    }
+    const clean = stripFunctionBlocks(stripClassLikeBlocks(key))
       .replace(/\/\*[\s\S]*?\*\//g, '')
       .replace(/\/\/.*$/gm, '');
     const out = [];
@@ -3627,6 +3671,8 @@ class CppToCTranspiler {
     while ((m = rx.exec(clean)) !== null) {
       out.push(m[1]);
     }
+    this._cachedSimpleGlobalNamesSource = key;
+    this._cachedSimpleGlobalNames = out;
     return out;
   }
 
@@ -3643,7 +3689,16 @@ class CppToCTranspiler {
   }
 
   extractFunctionPointerTypedefNames(sourceText) {
-    const clean = String(sourceText || '')
+    const key = String(sourceText || '');
+    if (this._cachedFnPtrTypedefsSource === key && this._cachedFnPtrTypedefs) {
+      return this._cachedFnPtrTypedefs;
+    }
+    if (!key.includes('typedef')) {
+      this._cachedFnPtrTypedefsSource = key;
+      this._cachedFnPtrTypedefs = [];
+      return this._cachedFnPtrTypedefs;
+    }
+    const clean = key
       .replace(/\/\*[\s\S]*?\*\//g, '')
       .replace(/\/\/.*$/gm, '');
     const out = [];
@@ -3652,6 +3707,8 @@ class CppToCTranspiler {
     while ((m = rx.exec(clean)) !== null) {
       out.push(m[1]);
     }
+    this._cachedFnPtrTypedefsSource = key;
+    this._cachedFnPtrTypedefs = out;
     return out;
   }
 
@@ -11383,11 +11440,14 @@ class CppToCTranspiler {
             i = scanPos;
             continue;
           }
-          if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch === '_') {
+          const c0 = src.charCodeAt(i) | 0;
+          if ((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) || c0 === 95) {
             const prevCh = i > 0 ? src[i - 1] : '';
             const prevTwo = i > 1 ? src.slice(i - 2, i) : '';
             let j = i;
-            while (j < n && ((src[j] >= 'A' && src[j] <= 'Z') || (src[j] >= 'a' && src[j] <= 'z') || (src[j] >= '0' && src[j] <= '9') || src[j] === '_' || src[j] === ':')) {
+            while (j < n) {
+              const cj = src.charCodeAt(j) | 0;
+              if (!((cj >= 65 && cj <= 90) || (cj >= 97 && cj <= 122) || (cj >= 48 && cj <= 57) || cj === 95 || cj === 58)) break;
               j += 1;
             }
             const name = src.slice(i, j);
@@ -12280,8 +12340,10 @@ class Cpp98Compiler {
     // Handle this->member + string concatenations before replacing this->member with 0.
     // These create invalid arithmetic operations (int + string) in WAT.
     // Pattern: this->member + "string" or this->member + " " + "string" -> replace with just "string"
-    out = out.replace(/this->([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*("[^"]*"(?:\s*\+\s*"[^"]*")*)/g, '$2');
-    out = out.replace(/("[^"]*"(?:\s*\+\s*"[^"]*")*)\s*\+\s*this->([A-Za-z_][A-Za-z0-9_]*)/g, '$1');
+    if (out.includes('this->')) {
+      out = out.replace(/this->([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*("[^"]*"(?:\s*\+\s*"[^"]*")*)/g, '$2');
+      out = out.replace(/("[^"]*"(?:\s*\+\s*"[^"]*")*)\s*\+\s*this->([A-Za-z_][A-Za-z0-9_]*)/g, '$1');
+    }
 
     // C89 has no nullptr literal.
     out = out.replace(/\bnullptr\b/g, '0');
