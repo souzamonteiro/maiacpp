@@ -372,11 +372,19 @@ function stripUsingNamespaceDirectives(source) {
 function looksLikeMaiaGeneratedSourceText(sourceText) {
   const source = String(sourceText || '');
   if (!source) return false;
-  const maiaHits = source.match(/\b__maia_[A-Za-z0-9_]+\b/g) || [];
-  if (maiaHits.length < 8) return false;
-  return source.includes('__maia_console_concat2(')
-    || source.includes('__console__log(')
-    || source.includes('__maia_runtime_alloc_value(');
+  if (
+    !source.includes('__maia_console_concat2(')
+    && !source.includes('__console__log(')
+    && !source.includes('__maia_runtime_alloc_value(')
+  ) {
+    return false;
+  }
+  const rx = /\b__maia_[A-Za-z0-9_]+\b/g;
+  let hits = 0;
+  while (rx.exec(source)) {
+    if (++hits >= 8) return true;
+  }
+  return false;
 }
 
 function extractNamespaceNames(source) {
@@ -4876,6 +4884,7 @@ class CppToCTranspiler {
     });
     if (fns.length === 0) return;
     const structuredMain = this.extractMainStructuredPlan(this.options.source || '');
+    const sourceLooksMaiaGenerated = looksLikeMaiaGeneratedSourceText(this.options.source || '');
     const filePathNorm = String((this.options ? this.options.filePath : undefined) || '').replace(/\\/g, '/');
 
     this.em.line('/* Global functions */');
@@ -4916,7 +4925,6 @@ class CppToCTranspiler {
         && !(fn.namespacePath ? fn.namespacePath.length : undefined)
         && !/::/.test(rawBodyText)
         && (Boolean(fn.resourceDeterministicHint) || this.mainReferencesTopLevelAliasesOrGlobals(rawBodyText) || mainCallsKnownTopLevelFn);
-      const sourceLooksMaiaGenerated = looksLikeMaiaGeneratedSourceText(this.options.source || '');
       const preferCStyleMain = skipStructuredMain || sourceLooksMaiaGenerated;
       const hasStructuredCandidate = Boolean(
         fn.simpleIfReturn
@@ -10444,11 +10452,26 @@ class CppToCTranspiler {
 
     if (!fn) {
       const source = String((this.options ? this.options.source : undefined) || '');
-      const escapedName = String(baseName || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const definitionPattern = new RegExp(
-        `(?:^|\\n)\\s*(?:static\\s+)?[A-Za-z_][A-Za-z0-9_:\\s\\*]*\\b${escapedName}\\s*\\(([^)]*)\\)\\s*\\{`,
-        'g'
-      );
+      if (!this._cachedCMainCalleeDefs || this._cachedCMainCalleeDefsSource !== source) {
+        const defMap = new Map();
+        const scanRx = /(?:^|\n)\s*(?:static\s+)?[A-Za-z_][A-Za-z0-9_:\s\*]*\b([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*\{/g;
+        let scanMatch;
+        while ((scanMatch = scanRx.exec(source)) !== null) {
+          const defName = scanMatch[1];
+          let list = defMap.get(defName);
+          if (!list) {
+            list = [];
+            defMap.set(defName, list);
+          }
+          list.push(scanMatch[2]);
+        }
+        this._cachedCMainCalleeDefsSource = source;
+        this._cachedCMainCalleeDefs = defMap;
+      }
+      const candidates = this._cachedCMainCalleeDefs.get(baseName);
+      if (!candidates || candidates.length === 0) {
+        return baseName;
+      }
       const splitTopLevelArgs = (raw) => {
         const sourceText = String(raw || '').trim();
         if (!sourceText || sourceText === 'void') return [];
@@ -10485,9 +10508,8 @@ class CppToCTranspiler {
           .replace(/\s+/g, ' ')
           .trim();
       };
-      let match;
-      while ((match = definitionPattern.exec(source)) !== null) {
-        const rawParamText = String(match[1] || '').trim();
+      for (let ci = 0; ci < candidates.length; ci += 1) {
+        const rawParamText = String(candidates[ci] || '').trim();
         const rawParams = splitTopLevelArgs(rawParamText);
         // C++ permits `void f(void)` as a no-argument declaration.  The
         // declaration lowering keeps `void` in its mangled signature, so the
@@ -10851,13 +10873,19 @@ class CppToCTranspiler {
 
     let unitUsesExceptions = false;
     if (Array.isArray(allFns)) {
-      for (let fi = 0; fi < allFns.length; fi = (fi + 1) | 0) {
-        const fItem = allFns[fi];
-        const fBody = fItem ? fItem.bodyText : '';
-        if (fBody && /\b(?:try|catch|throw)\b/.test(fBody)) {
-          unitUsesExceptions = true;
-          break;
+      if (this._cachedUnitUsesExceptions !== undefined && this._cachedUnitUsesExceptionsFns === allFns) {
+        unitUsesExceptions = this._cachedUnitUsesExceptions;
+      } else {
+        for (let fi = 0; fi < allFns.length; fi = (fi + 1) | 0) {
+          const fItem = allFns[fi];
+          const fBody = fItem ? fItem.bodyText : '';
+          if (fBody && /\b(?:try|catch|throw)\b/.test(fBody)) {
+            unitUsesExceptions = true;
+            break;
+          }
         }
+        this._cachedUnitUsesExceptionsFns = allFns;
+        this._cachedUnitUsesExceptions = unitUsesExceptions;
       }
     }
     if (unitUsesExceptions && rawBody.includes('(') && !rawBody.includes('__exc_push')) {
@@ -11105,46 +11133,53 @@ class CppToCTranspiler {
 
     const rewriteFallbackSpecialCases = (text) => {
       const typedefSource = String(this.options.source || '');
-      const functionPointerTypedefNames = new Set(this.extractFunctionPointerTypedefNames(typedefSource));
-      const functionPointerTypedefArity = new Map();
-      const typedefRx = /typedef\s+[^;]*\(\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*\(([^;]*)\)\s*;/g;
-      const countTopLevelParams = (raw) => {
-        const src = String(raw || '').trim();
-        if (!src || src === 'void') return 0;
-        let count = 1;
-        let depth = 0;
-        let inString = false;
-        let inChar = false;
-        for (let i = 0; i < src.length; i += 1) {
-          const ch = src[i];
-          const prev = i > 0 ? src[i - 1] : '';
-          if (inString) {
-            if (ch === '"' && prev !== '\\') inString = false;
-            continue;
+      let typedefInfo = this._cachedFnPtrTypedefInfo;
+      if (!typedefInfo || typedefInfo.source !== typedefSource) {
+        const functionPointerTypedefNames = new Set(this.extractFunctionPointerTypedefNames(typedefSource));
+        const functionPointerTypedefArity = new Map();
+        const typedefRx = /typedef\s+[^;]*\(\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*\(([^;]*)\)\s*;/g;
+        const countTopLevelParams = (raw) => {
+          const src = String(raw || '').trim();
+          if (!src || src === 'void') return 0;
+          let count = 1;
+          let depth = 0;
+          let inString = false;
+          let inChar = false;
+          for (let i = 0; i < src.length; i += 1) {
+            const ch = src[i];
+            const prev = i > 0 ? src[i - 1] : '';
+            if (inString) {
+              if (ch === '"' && prev !== '\\') inString = false;
+              continue;
+            }
+            if (inChar) {
+              if (ch === '\'' && prev !== '\\') inChar = false;
+              continue;
+            }
+            if (ch === '"') {
+              inString = true;
+              continue;
+            }
+            if (ch === '\'') {
+              inChar = true;
+              continue;
+            }
+            if (ch === '(') depth += 1;
+            else if (ch === ')' && depth > 0) depth -= 1;
+            else if (ch === ',' && depth === 0) count += 1;
           }
-          if (inChar) {
-            if (ch === '\'' && prev !== '\\') inChar = false;
-            continue;
-          }
-          if (ch === '"') {
-            inString = true;
-            continue;
-          }
-          if (ch === '\'') {
-            inChar = true;
-            continue;
-          }
-          if (ch === '(') depth += 1;
-          else if (ch === ')' && depth > 0) depth -= 1;
-          else if (ch === ',' && depth === 0) count += 1;
-        }
-        return count;
-      };
+          return count;
+        };
 
-      let typedefMatch;
-      while ((typedefMatch = typedefRx.exec(typedefSource)) !== null) {
-        functionPointerTypedefArity.set(typedefMatch[1], countTopLevelParams(typedefMatch[2]));
+        let typedefMatch;
+        while ((typedefMatch = typedefRx.exec(typedefSource)) !== null) {
+          functionPointerTypedefArity.set(typedefMatch[1], countTopLevelParams(typedefMatch[2]));
+        }
+        typedefInfo = { source: typedefSource, names: functionPointerTypedefNames, arity: functionPointerTypedefArity };
+        this._cachedFnPtrTypedefInfo = typedefInfo;
       }
+      const functionPointerTypedefNames = typedefInfo.names;
+      const functionPointerTypedefArity = typedefInfo.arity;
 
       const fnPtrLocals = new Map();
       const linesOut = [];
