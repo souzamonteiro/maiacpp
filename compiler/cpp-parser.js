@@ -8,7 +8,11 @@ class Lexer {
     this.templateBraceDepthStack = [];
     this._bucketsReady = false;
     this._firstCharBuckets = null;
-    this._pureWsMask = 0;
+    this._hasPureWs = false;
+    this._wsSpace = false;
+    this._wsTab = false;
+    this._wsLf = false;
+    this._wsCr = false;
     this._hasParenComment = false;
     this.tokenPatterns = [    { type: 'TOKEN_try', regex: /^try/ },    { type: 'TOKEN__3A_', regex: /^:/ },    { type: 'TOKEN__2C_', regex: /^,/ },    { type: 'TOKEN__28_', regex: /^\(/ },    { type: 'TOKEN__29_', regex: /^\)/ },    { type: 'TOKEN__3A__3A_', regex: /^::/ },    { type: 'TOKEN__3B_', regex: /^;/ },    { type: 'TOKEN_friend', regex: /^friend/ },    { type: 'TOKEN_typedef', regex: /^typedef/ },    { type: 'TOKEN__5F__5F_attribute_5F__5F_', regex: /^__attribute__/ },    { type: 'TOKEN_auto', regex: /^auto/ },    { type: 'TOKEN_register', regex: /^register/ },    { type: 'TOKEN_static', regex: /^static/ },    { type: 'TOKEN_extern', regex: /^extern/ },    { type: 'TOKEN_mutable', regex: /^mutable/ },    { type: 'TOKEN_inline', regex: /^inline/ },    { type: 'TOKEN_virtual', regex: /^virtual/ },    { type: 'TOKEN_explicit', regex: /^explicit/ },    { type: 'TOKEN__3C_', regex: /^</ },    { type: 'TOKEN__3E_', regex: /^>/ },    { type: 'TOKEN_template', regex: /^template/ },    { type: 'TOKEN_char', regex: /^char/ },    { type: 'TOKEN_wchar_5F_t', regex: /^wchar_t/ },    { type: 'TOKEN_bool', regex: /^bool/ },    { type: 'TOKEN_short', regex: /^short/ },    { type: 'TOKEN_int', regex: /^int/ },    { type: 'TOKEN_long', regex: /^long/ },    { type: 'TOKEN_signed', regex: /^signed/ },    { type: 'TOKEN_unsigned', regex: /^unsigned/ },    { type: 'TOKEN_float', regex: /^float/ },    { type: 'TOKEN_double', regex: /^double/ },    { type: 'TOKEN_void', regex: /^void/ },    { type: 'TOKEN_enum', regex: /^enum/ },    { type: 'TOKEN_typename', regex: /^typename/ },    { type: 'TOKEN_class', regex: /^class/ },    { type: 'TOKEN_struct', regex: /^struct/ },    { type: 'TOKEN_union', regex: /^union/ },    { type: 'TOKEN_const', regex: /^const/ },    { type: 'TOKEN_volatile', regex: /^volatile/ },    { type: 'TOKEN__7B_', regex: /^\{/ },    { type: 'TOKEN__7D_', regex: /^\}/ },    { type: 'TOKEN_private', regex: /^private/ },    { type: 'TOKEN_protected', regex: /^protected/ },    { type: 'TOKEN_public', regex: /^public/ },    { type: 'TOKEN__3D_', regex: /^=/ },    { type: 'TOKEN_namespace', regex: /^namespace/ },    { type: 'TOKEN_using', regex: /^using/ },    { type: 'TOKEN_asm', regex: /^asm/ },    { type: 'TOKEN__5B_', regex: /^\[/ },    { type: 'TOKEN__5D_', regex: /^\]/ },    { type: 'TOKEN__2A_', regex: /^\*/ },    { type: 'TOKEN__26_', regex: /^&/ },    { type: 'TOKEN__7E_', regex: /^~/ },    { type: 'TOKEN_operator', regex: /^operator/ },    { type: 'TOKEN_new', regex: /^new/ },    { type: 'TOKEN_delete', regex: /^delete/ },    { type: 'TOKEN__2B_', regex: /^\+/ },    { type: 'TOKEN__2D_', regex: /^-/ },    { type: 'TOKEN__2F_', regex: /^\// },    { type: 'TOKEN__25_', regex: /^%/ },    { type: 'TOKEN__5E_', regex: /^\^/ },    { type: 'TOKEN__7C_', regex: /^\|/ },    { type: 'TOKEN__21_', regex: /^!/ },    { type: 'TOKEN__2B__3D_', regex: /^\+=/ },    { type: 'TOKEN__2D__3D_', regex: /^-=/ },    { type: 'TOKEN__2A__3D_', regex: /^\*=/ },    { type: 'TOKEN__2F__3D_', regex: /^\/=/ },    { type: 'TOKEN__25__3D_', regex: /^%=/ },    { type: 'TOKEN__5E__3D_', regex: /^\^=/ },    { type: 'TOKEN__26__3D_', regex: /^&=/ },    { type: 'TOKEN__7C__3D_', regex: /^\|=/ },    { type: 'TOKEN__3C__3C_', regex: /^<</ },    { type: 'TOKEN__3E__3E_', regex: /^>>/ },    { type: 'TOKEN__3E__3E__3D_', regex: /^>>=/ },    { type: 'TOKEN__3C__3C__3D_', regex: /^<<=/ },    { type: 'TOKEN__3D__3D_', regex: /^==/ },    { type: 'TOKEN__21__3D_', regex: /^!=/ },    { type: 'TOKEN__3C__3D_', regex: /^<=/ },    { type: 'TOKEN__3E__3D_', regex: /^>=/ },    { type: 'TOKEN__26__26_', regex: /^&&/ },    { type: 'TOKEN__7C__7C_', regex: /^\|\|/ },    { type: 'TOKEN__2B__2B_', regex: /^\+\+/ },    { type: 'TOKEN__2D__2D_', regex: /^--/ },    { type: 'TOKEN__2D__3E__2A_', regex: /^->\*/ },    { type: 'TOKEN__2D__3E_', regex: /^->/ },    { type: 'TOKEN__2E__2E__2E_', regex: /^\.\.\./ },    { type: 'TOKEN_throw', regex: /^throw/ },    { type: 'TOKEN_export', regex: /^export/ },    { type: 'TOKEN_case', regex: /^case/ },    { type: 'TOKEN_default', regex: /^default/ },    { type: 'TOKEN_if', regex: /^if/ },    { type: 'TOKEN_else', regex: /^else/ },    { type: 'TOKEN_switch', regex: /^switch/ },    { type: 'TOKEN_while', regex: /^while/ },    { type: 'TOKEN_do', regex: /^do/ },    { type: 'TOKEN_for', regex: /^for/ },    { type: 'TOKEN_goto', regex: /^goto/ },    { type: 'TOKEN_continue', regex: /^continue/ },    { type: 'TOKEN_break', regex: /^break/ },    { type: 'TOKEN_return', regex: /^return/ },    { type: 'TOKEN_catch', regex: /^catch/ },    { type: 'TOKEN__3F_', regex: /^\?/ },    { type: 'TOKEN__2E__2A_', regex: /^\.\*/ },    { type: 'TOKEN_sizeof', regex: /^sizeof/ },    { type: 'TOKEN_dynamic_5F_cast', regex: /^dynamic_cast/ },    { type: 'TOKEN_static_5F_cast', regex: /^static_cast/ },    { type: 'TOKEN_reinterpret_5F_cast', regex: /^reinterpret_cast/ },    { type: 'TOKEN_const_5F_cast', regex: /^const_cast/ },    { type: 'TOKEN_typeid', regex: /^typeid/ },    { type: 'TOKEN__2E_', regex: /^\./ },    { type: 'TOKEN_this', regex: /^this/ },    { type: 'TOKEN_false', regex: /^false/ },    { type: 'TOKEN_true', regex: /^true/ },    { type: 'Identifier', regex: /^(?:[A-Z]|_|[a-z]|[\u00c0-\u00d6]|[\u00d8-\u00f6]|[\u00f8-\u02ff]|[\u0370-\u037d]|[\u037f-\u1fff]|[\u200c-\u200d]|[\u2070-\u218f]|[\u2c00-\u2fef]|[\u3001-\ud7ff]|[\uf900-\ufdcf]|[\ufdf0-\ufffd]|(?:[\ud800][\udc00-\udfff]|[\ud801-\udb7e][\udc00-\udfff]|[\udb7f][\udc00-\udfff]))(?:(?:(?:[A-Z]|_|[a-z]|[\u00c0-\u00d6]|[\u00d8-\u00f6]|[\u00f8-\u02ff]|[\u0370-\u037d]|[\u037f-\u1fff]|[\u200c-\u200d]|[\u2070-\u218f]|[\u2c00-\u2fef]|[\u3001-\ud7ff]|[\uf900-\ufdcf]|[\ufdf0-\ufffd]|(?:[\ud800][\udc00-\udfff]|[\ud801-\udb7e][\udc00-\udfff]|[\udb7f][\udc00-\udfff]))|[0-9]|·|[\u0300-\u036f]|[\u203f-\u2040]))*/ },    { type: 'IntegerConstant', regex: /^(?:0(?:(?:[xX](?:[0-9a-fA-F])+|[bB](?:[01])+|(?:[0-7])+))?(?:(?:[uU](?:[lL](?:[lL])?)?|[lL](?:[lL])?(?:[uU])?))?|[1-9](?:[0-9])*(?:(?:[uU](?:[lL](?:[lL])?)?|[lL](?:[lL])?(?:[uU])?))?)/ },    { type: 'FloatingConstant', regex: /^(?:(?:(?:[0-9])+\.(?:[0-9])*(?:[eE](?:[+-])?(?:[0-9])+)?(?:[fFlL])?|\.(?:[0-9])+(?:[eE](?:[+-])?(?:[0-9])+)?(?:[fFlL])?|(?:[0-9])+[eE](?:[+-])?(?:[0-9])+(?:[fFlL])?|(?:[0-9])+[fFlL])|(?:0[xX](?:(?:[0-9a-fA-F])+\.(?:[0-9a-fA-F])*|\.(?:[0-9a-fA-F])+|(?:[0-9a-fA-F])+)[pP](?:[+-])?(?:[0-9])+(?:[fFlL])?|0[xX](?:(?:[0-9a-fA-F])+\.(?:[0-9a-fA-F])*|\.(?:[0-9a-fA-F])+|(?:[0-9a-fA-F])+)[pP](?:[+-])?(?:[0-9])+(?:[fFlL])?))/ },    { type: 'CharacterConstant', regex: /^(?:\\\\)?'(?:(?:[\u0020-\u0026]|[\u0028-\u005b]|[\u005d-\u007e]|(?:\\['"\\?\\\\abfnrtv]|\\[0-7](?:[0-7])?(?:[0-7])?|\\x(?:[0-9a-fA-F])+|(?:\\u[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]|\\U[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]))))+'/ },    { type: 'StringLiteral', regex: /^"(?:(?:(?:\\['"\\?\\\\abfnrtv]|\\[0-7](?:[0-7])?(?:[0-7])?|\\x(?:[0-9a-fA-F])+|(?:\\u[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]|\\U[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]))|[\u0021-\u0021]|[\u0023-\u005b]|[\u005d-\u007e]|[\u0080-\ud7ff]|(?:[\ue000-\uffff]|[\ud800][\udc00-\udfff]|[\ud801-\udbfe][\udc00-\udfff]|[\udbff][\udc00-\udfff])| |\u0009))*"/ },    { type: 'skip', regex: /^(?:[\u0009\u000A\u000D\u0020]+|\/\/[^\n]*\n?|\/\*(?!\s*ws\s*:)[\s\S]*?\*\/)+/, skip: true },    { type: 'Comment', regex: /^(?:\/\*(?:(?:(?:[^*])|(?:\*(?:[^/]))))*\*\/|\/\/(?:(?:\u0009|[\u0020-\ud7ff]|[\ue000-\ufffd]|(?:[\ud800][\udc00-\udfff]|[\ud801-\udbfe][\udc00-\udfff]|[\udbff][\udc00-\udfff])))*(?:(?:\u000a|\u000d|\u000d\u000a)|(?![\s\S])))/ },    { type: 'PreprocessingDirective', regex: /^(?:(?:#(?:(?: |\u0009|\u000b|\u000c))*define(?:(?: |\u0009|\u000b|\u000c))+(?:[A-Z]|_|[a-z]|[\u00c0-\u00d6]|[\u00d8-\u00f6]|[\u00f8-\u02ff]|[\u0370-\u037d]|[\u037f-\u1fff]|[\u200c-\u200d]|[\u2070-\u218f]|[\u2c00-\u2fef]|[\u3001-\ud7ff]|[\uf900-\ufdcf]|[\ufdf0-\ufffd]|(?:[\ud800][\udc00-\udfff]|[\ud801-\udb7e][\udc00-\udfff]|[\udb7f][\udc00-\udfff]))(?:(?:(?:[A-Z]|_|[a-z]|[\u00c0-\u00d6]|[\u00d8-\u00f6]|[\u00f8-\u02ff]|[\u0370-\u037d]|[\u037f-\u1fff]|[\u200c-\u200d]|[\u2070-\u218f]|[\u2c00-\u2fef]|[\u3001-\ud7ff]|[\uf900-\ufdcf]|[\ufdf0-\ufffd]|(?:[\ud800][\udc00-\udfff]|[\ud801-\udb7e][\udc00-\udfff]|[\udb7f][\udc00-\udfff]))|[0-9]|·|[\u0300-\u036f]|[\u203f-\u2040]))*(?:(?:(?:(?:(?: |\u0009|\u000b|\u000c))+(?:(?:[\u0020-\u007e]|\u0009))+))?(?:(?: |\u0009|\u000b|\u000c))*(?:(?:\u000a|\u000d|\u000d\u000a)|(?![\s\S]))|\((?:(?: |\u0009|\u000b|\u000c))*(?:(?:(?:[A-Z]|_|[a-z]|[\u00c0-\u00d6]|[\u00d8-\u00f6]|[\u00f8-\u02ff]|[\u0370-\u037d]|[\u037f-\u1fff]|[\u200c-\u200d]|[\u2070-\u218f]|[\u2c00-\u2fef]|[\u3001-\ud7ff]|[\uf900-\ufdcf]|[\ufdf0-\ufffd]|(?:[\ud800][\udc00-\udfff]|[\ud801-\udb7e][\udc00-\udfff]|[\udb7f][\udc00-\udfff]))(?:(?:(?:[A-Z]|_|[a-z]|[\u00c0-\u00d6]|[\u00d8-\u00f6]|[\u00f8-\u02ff]|[\u0370-\u037d]|[\u037f-\u1fff]|[\u200c-\u200d]|[\u2070-\u218f]|[\u2c00-\u2fef]|[\u3001-\ud7ff]|[\uf900-\ufdcf]|[\ufdf0-\ufffd]|(?:[\ud800][\udc00-\udfff]|[\ud801-\udb7e][\udc00-\udfff]|[\udb7f][\udc00-\udfff]))|[0-9]|·|[\u0300-\u036f]|[\u203f-\u2040]))*(?:(?:(?:(?: |\u0009|\u000b|\u000c))*,(?:(?: |\u0009|\u000b|\u000c))*(?:[A-Z]|_|[a-z]|[\u00c0-\u00d6]|[\u00d8-\u00f6]|[\u00f8-\u02ff]|[\u0370-\u037d]|[\u037f-\u1fff]|[\u200c-\u200d]|[\u2070-\u218f]|[\u2c00-\u2fef]|[\u3001-\ud7ff]|[\uf900-\ufdcf]|[\ufdf0-\ufffd]|(?:[\ud800][\udc00-\udfff]|[\ud801-\udb7e][\udc00-\udfff]|[\udb7f][\udc00-\udfff]))(?:(?:(?:[A-Z]|_|[a-z]|[\u00c0-\u00d6]|[\u00d8-\u00f6]|[\u00f8-\u02ff]|[\u0370-\u037d]|[\u037f-\u1fff]|[\u200c-\u200d]|[\u2070-\u218f]|[\u2c00-\u2fef]|[\u3001-\ud7ff]|[\uf900-\ufdcf]|[\ufdf0-\ufffd]|(?:[\ud800][\udc00-\udfff]|[\ud801-\udb7e][\udc00-\udfff]|[\udb7f][\udc00-\udfff]))|[0-9]|·|[\u0300-\u036f]|[\u203f-\u2040]))*))*(?:(?:(?:(?: |\u0009|\u000b|\u000c))*,(?:(?: |\u0009|\u000b|\u000c))*\.\.\.))?|\.\.\.))?(?:(?: |\u0009|\u000b|\u000c))*\)(?:(?:(?:(?: |\u0009|\u000b|\u000c))+(?:(?:[\u0020-\u007e]|\u0009))+))?(?:(?: |\u0009|\u000b|\u000c))*(?:(?:\u000a|\u000d|\u000d\u000a)|(?![\s\S])))|#(?:(?: |\u0009|\u000b|\u000c))*undef(?:(?: |\u0009|\u000b|\u000c))+(?:[A-Z]|_|[a-z]|[\u00c0-\u00d6]|[\u00d8-\u00f6]|[\u00f8-\u02ff]|[\u0370-\u037d]|[\u037f-\u1fff]|[\u200c-\u200d]|[\u2070-\u218f]|[\u2c00-\u2fef]|[\u3001-\ud7ff]|[\uf900-\ufdcf]|[\ufdf0-\ufffd]|(?:[\ud800][\udc00-\udfff]|[\ud801-\udb7e][\udc00-\udfff]|[\udb7f][\udc00-\udfff]))(?:(?:(?:[A-Z]|_|[a-z]|[\u00c0-\u00d6]|[\u00d8-\u00f6]|[\u00f8-\u02ff]|[\u0370-\u037d]|[\u037f-\u1fff]|[\u200c-\u200d]|[\u2070-\u218f]|[\u2c00-\u2fef]|[\u3001-\ud7ff]|[\uf900-\ufdcf]|[\ufdf0-\ufffd]|(?:[\ud800][\udc00-\udfff]|[\ud801-\udb7e][\udc00-\udfff]|[\udb7f][\udc00-\udfff]))|[0-9]|·|[\u0300-\u036f]|[\u203f-\u2040]))*(?:(?: |\u0009|\u000b|\u000c))*(?:(?:\u000a|\u000d|\u000d\u000a)|(?![\s\S]))|#(?:(?: |\u0009|\u000b|\u000c))*include(?:(?: |\u0009|\u000b|\u000c))+(?:<(?:(?:[\u0020-\u003d]|[\u003f-\u007e]|\u0009))+>|"(?:(?:[\u0020-\u0021]|[\u0023-\u007e]|\u0009))*")(?:(?: |\u0009|\u000b|\u000c))*(?:(?:\u000a|\u000d|\u000d\u000a)|(?![\s\S]))|#(?:(?: |\u0009|\u000b|\u000c))*line(?:(?: |\u0009|\u000b|\u000c))+(?:0(?:(?:[xX](?:[0-9a-fA-F])+|[bB](?:[01])+|(?:[0-7])+))?(?:(?:[uU](?:[lL](?:[lL])?)?|[lL](?:[lL])?(?:[uU])?))?|[1-9](?:[0-9])*(?:(?:[uU](?:[lL](?:[lL])?)?|[lL](?:[lL])?(?:[uU])?))?)(?:(?:(?:(?: |\u0009|\u000b|\u000c))+(?:<(?:(?:[\u0020-\u003d]|[\u003f-\u007e]|\u0009))+>|"(?:(?:[\u0020-\u0021]|[\u0023-\u007e]|\u0009))*")))?(?:(?: |\u0009|\u000b|\u000c))*(?:(?:\u000a|\u000d|\u000d\u000a)|(?![\s\S]))|#(?:(?: |\u0009|\u000b|\u000c))*error(?:(?:(?:(?: |\u0009|\u000b|\u000c))+(?:(?:[\u0020-\u007e]|\u0009))+))?(?:(?: |\u0009|\u000b|\u000c))*(?:(?:\u000a|\u000d|\u000d\u000a)|(?![\s\S]))|#(?:(?: |\u0009|\u000b|\u000c))*pragma(?:(?:(?:(?: |\u0009|\u000b|\u000c))+(?:(?:[\u0020-\u007e]|\u0009))+))?(?:(?: |\u0009|\u000b|\u000c))*(?:(?:\u000a|\u000d|\u000d\u000a)|(?![\s\S])))|(?:#(?:(?: |\u0009|\u000b|\u000c))*if(?:(?: |\u0009|\u000b|\u000c))+(?:(?:(?:[\u0020-\u007e]|\u0009))+)?(?:(?: |\u0009|\u000b|\u000c))*(?:(?:\u000a|\u000d|\u000d\u000a)|(?![\s\S]))|#(?:(?: |\u0009|\u000b|\u000c))*ifdef(?:(?: |\u0009|\u000b|\u000c))+(?:[A-Z]|_|[a-z]|[\u00c0-\u00d6]|[\u00d8-\u00f6]|[\u00f8-\u02ff]|[\u0370-\u037d]|[\u037f-\u1fff]|[\u200c-\u200d]|[\u2070-\u218f]|[\u2c00-\u2fef]|[\u3001-\ud7ff]|[\uf900-\ufdcf]|[\ufdf0-\ufffd]|(?:[\ud800][\udc00-\udfff]|[\ud801-\udb7e][\udc00-\udfff]|[\udb7f][\udc00-\udfff]))(?:(?:(?:[A-Z]|_|[a-z]|[\u00c0-\u00d6]|[\u00d8-\u00f6]|[\u00f8-\u02ff]|[\u0370-\u037d]|[\u037f-\u1fff]|[\u200c-\u200d]|[\u2070-\u218f]|[\u2c00-\u2fef]|[\u3001-\ud7ff]|[\uf900-\ufdcf]|[\ufdf0-\ufffd]|(?:[\ud800][\udc00-\udfff]|[\ud801-\udb7e][\udc00-\udfff]|[\udb7f][\udc00-\udfff]))|[0-9]|·|[\u0300-\u036f]|[\u203f-\u2040]))*(?:(?: |\u0009|\u000b|\u000c))*(?:(?:\u000a|\u000d|\u000d\u000a)|(?![\s\S]))|#(?:(?: |\u0009|\u000b|\u000c))*ifndef(?:(?: |\u0009|\u000b|\u000c))+(?:[A-Z]|_|[a-z]|[\u00c0-\u00d6]|[\u00d8-\u00f6]|[\u00f8-\u02ff]|[\u0370-\u037d]|[\u037f-\u1fff]|[\u200c-\u200d]|[\u2070-\u218f]|[\u2c00-\u2fef]|[\u3001-\ud7ff]|[\uf900-\ufdcf]|[\ufdf0-\ufffd]|(?:[\ud800][\udc00-\udfff]|[\ud801-\udb7e][\udc00-\udfff]|[\udb7f][\udc00-\udfff]))(?:(?:(?:[A-Z]|_|[a-z]|[\u00c0-\u00d6]|[\u00d8-\u00f6]|[\u00f8-\u02ff]|[\u0370-\u037d]|[\u037f-\u1fff]|[\u200c-\u200d]|[\u2070-\u218f]|[\u2c00-\u2fef]|[\u3001-\ud7ff]|[\uf900-\ufdcf]|[\ufdf0-\ufffd]|(?:[\ud800][\udc00-\udfff]|[\ud801-\udb7e][\udc00-\udfff]|[\udb7f][\udc00-\udfff]))|[0-9]|·|[\u0300-\u036f]|[\u203f-\u2040]))*(?:(?: |\u0009|\u000b|\u000c))*(?:(?:\u000a|\u000d|\u000d\u000a)|(?![\s\S])))|#(?:(?: |\u0009|\u000b|\u000c))*elif(?:(?: |\u0009|\u000b|\u000c))+(?:(?:(?:[\u0020-\u007e]|\u0009))+)?(?:(?: |\u0009|\u000b|\u000c))*(?:(?:\u000a|\u000d|\u000d\u000a)|(?![\s\S]))|#(?:(?: |\u0009|\u000b|\u000c))*else(?:(?: |\u0009|\u000b|\u000c))*(?:(?:\u000a|\u000d|\u000d\u000a)|(?![\s\S]))|#(?:(?: |\u0009|\u000b|\u000c))*endif(?:(?: |\u0009|\u000b|\u000c))*(?:(?:\u000a|\u000d|\u000d\u000a)|(?![\s\S]))|#(?:(?: |\u0009|\u000b|\u000c))*(?:(?:\u000a|\u000d|\u000d\u000a)|(?![\s\S])))/ },    ];
   }
@@ -113,7 +117,7 @@ class Lexer {
         else if (esc === 118) ch = String.fromCharCode(11);
         else if (esc === 120) {
           if (i + 2 >= len || !this._isHexDigit(src.charCodeAt(i + 1)) || !this._isHexDigit(src.charCodeAt(i + 2))) return '';
-          ch = String.fromCharCode((this._hexVal(src.charCodeAt(i + 1)) << 4) | this._hexVal(src.charCodeAt(i + 2)));
+          ch = String.fromCharCode((this._hexVal(src.charCodeAt(i + 1)) * 16) + this._hexVal(src.charCodeAt(i + 2)));
           i += 2;
         } else if (esc === 117) {
           if (i + 4 >= len || src.charCodeAt(i + 1) === 123) return '';
@@ -121,7 +125,7 @@ class Lexer {
           for (let k = 1; k <= 4; k++) {
             const hc = src.charCodeAt(i + k);
             if (!this._isHexDigit(hc)) return '';
-            u = (u << 4) | this._hexVal(hc);
+            u = (u * 16) + this._hexVal(hc);
           }
           ch = String.fromCharCode(u);
           i += 4;
@@ -223,7 +227,7 @@ class Lexer {
           else if (esc === 118) { items.push(11); }
           else if (esc === 120) {
             if (j + 2 >= len || !this._isHexDigit(src.charCodeAt(j + 1)) || !this._isHexDigit(src.charCodeAt(j + 2))) return null;
-            items.push((this._hexVal(src.charCodeAt(j + 1)) << 4) | this._hexVal(src.charCodeAt(j + 2)));
+            items.push((this._hexVal(src.charCodeAt(j + 1)) * 16) + this._hexVal(src.charCodeAt(j + 2)));
             j += 2;
           } else if (esc === 117) {
             if (j + 4 >= len || src.charCodeAt(j + 1) === 123) return null;
@@ -231,7 +235,7 @@ class Lexer {
             for (let m = 1; m <= 4; m++) {
               const hc = src.charCodeAt(j + m);
               if (!this._isHexDigit(hc)) return null;
-              u = (u << 4) | this._hexVal(hc);
+              u = (u * 16) + this._hexVal(hc);
             }
             if (u >= 128) return null;
             items.push(u);
@@ -299,7 +303,7 @@ class Lexer {
       else if (esc === 118) chCode = 11;
       else if (esc === 120) {
         if (len < 5 || !this._isHexDigit(src.charCodeAt(3)) || !this._isHexDigit(src.charCodeAt(4))) return null;
-        chCode = (this._hexVal(src.charCodeAt(3)) << 4) | this._hexVal(src.charCodeAt(4));
+        chCode = (this._hexVal(src.charCodeAt(3)) * 16) + this._hexVal(src.charCodeAt(4));
         nextIdx = 5;
       } else if (esc === 117) {
         if (len < 7 || src.charCodeAt(3) === 123) return null;
@@ -307,7 +311,7 @@ class Lexer {
         for (let m = 3; m <= 6; m++) {
           const hc = src.charCodeAt(m);
           if (!this._isHexDigit(hc)) return null;
-          u = (u << 4) | this._hexVal(hc);
+          u = (u * 16) + this._hexVal(hc);
         }
         chCode = u;
         nextIdx = 7;
@@ -370,8 +374,11 @@ class Lexer {
     this._firstCharBuckets = buckets;
 
     const wsCodes = [32, 9, 10, 13];
-    const wsBits = [1, 2, 4, 8];
-    let wsMask = 0;
+    let hasPureWs = false;
+    this._wsSpace = false;
+    this._wsTab = false;
+    this._wsLf = false;
+    this._wsCr = false;
     for (let w = 0; w < 4; w++) {
       const code = wsCodes[w];
       const bucket = buckets[code];
@@ -389,11 +396,15 @@ class Lexer {
           }
         }
         if (allSkip && anyMatches) {
-          wsMask |= wsBits[w];
+          hasPureWs = true;
+          if (w === 0) this._wsSpace = true;
+          else if (w === 1) this._wsTab = true;
+          else if (w === 2) this._wsLf = true;
+          else if (w === 3) this._wsCr = true;
         }
       }
     }
-    this._pureWsMask = wsMask;
+    this._hasPureWs = hasPureWs;
 
     let hasParenComment = false;
     const b40 = buckets[40];
@@ -423,7 +434,11 @@ class Lexer {
     const input = String(chunk || '');
     const len = input.length;
     let pos = 0;
-    const wsMask = this._pureWsMask;
+    const hasPureWs = this._hasPureWs;
+    const wsSpace = this._wsSpace;
+    const wsTab = this._wsTab;
+    const wsLf = this._wsLf;
+    const wsCr = this._wsCr;
     const buckets = this._firstCharBuckets;
     const isGenericNameType = (type) => (
       type === 'Name' || type === 'NameChar' || type === 'NameStartChar'
@@ -432,21 +447,21 @@ class Lexer {
     while (pos < len) {
       let ch = input.charCodeAt(pos);
 
-      if (this.charClassDepth === 0 && wsMask !== 0) {
+      if (this.charClassDepth === 0 && hasPureWs) {
         if (
-          (ch === 32 && (wsMask & 1)) ||
-          (ch === 9 && (wsMask & 2)) ||
-          (ch === 10 && (wsMask & 4)) ||
-          (ch === 13 && (wsMask & 8))
+          (ch === 32 && wsSpace) ||
+          (ch === 9 && wsTab) ||
+          (ch === 10 && wsLf) ||
+          (ch === 13 && wsCr)
         ) {
           pos++;
           while (pos < len) {
             ch = input.charCodeAt(pos);
             if (
-              (ch === 32 && (wsMask & 1)) ||
-              (ch === 9 && (wsMask & 2)) ||
-              (ch === 10 && (wsMask & 4)) ||
-              (ch === 13 && (wsMask & 8))
+              (ch === 32 && wsSpace) ||
+              (ch === 9 && wsTab) ||
+              (ch === 10 && wsLf) ||
+              (ch === 13 && wsCr)
             ) {
               pos++;
             } else {
